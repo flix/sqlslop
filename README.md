@@ -17,9 +17,71 @@ milestones.
 | M5 `Eval` + `Exec`: single-table `SELECT` with `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`, scalar functions; golden tests vs Python | done |
 | M6 aggregates, `GROUP BY`/`HAVING`, `DISTINCT`, inner/left/cross nested-loop joins | done |
 | M7 index b-trees: seeks for equality prefixes and ranges, planner picks them, `explain` | done |
-| M8 CLI polish: REPL, output formats, error messages with positions | next |
+| M8 CLI: REPL with dot-commands, `--format=table|csv|json`, parse errors with a caret | done |
 
 ## Usage
+
+Build once with `java -jar flix.jar build-jar` to get `artifact/sqlslop.jar`,
+or run from source with `java -jar flix.jar run -- <args>` as below.
+
+### Interactive session
+
+```
+$ java -jar flix.jar run -- test/fixtures/Chinook_Sqlite.sqlite
+sqlslop> .tables
+Album
+Artist
+Customer
+Employee
+Genre
+Invoice
+InvoiceLine
+MediaType
+Playlist
+PlaylistTrack
+Track
+sqlslop> SELECT ArtistId, Name FROM Artist
+    ...>   WHERE Name LIKE '%jobim%' ORDER BY ArtistId;
+ArtistId  Name
+--------  --------------------
+46        Antônio Carlos Jobim
+sqlslop> .explain SELECT * FROM Track WHERE AlbumId = 1
+    SEARCH Track USING INDEX IFK_TrackAlbumId (AlbumId=?)
+  FILTER
+PROJECT 9 columns
+sqlslop> .format csv
+sqlslop> SELECT COUNT(*) AS n FROM PlaylistTrack WHERE PlaylistId = 1;
+n
+3290
+sqlslop> SELECT Name FORM Artist;
+Error: parse error: unexpected 'Artist'
+  SELECT Name FORM Artist;
+                   ^
+sqlslop> .quit
+```
+
+A statement ends at a line ending in `;`. Dot-commands: `.tables`,
+`.indexes [table]`, `.schema [table]`, `.explain <sql>`, `.format table|csv|json`
+(also `.mode`), `.help`, `.quit`; end of input also quits.
+
+### One-shot queries and formats
+
+```
+java -jar flix.jar run -- --format=json test/fixtures/Chinook_Sqlite.sqlite "SELECT g.Name AS genre, COUNT(*) AS tracks FROM Track t JOIN Genre g ON g.GenreId = t.GenreId GROUP BY g.GenreId ORDER BY tracks DESC LIMIT 3"
+```
+
+```
+[{"genre":"Rock","tracks":1297},
+{"genre":"Latin","tracks":579},
+{"genre":"Metal","tracks":374}]
+```
+
+`--format=csv` writes a header line and quotes fields that need it;
+`--format=table` (the default) aligns columns and shows NULL as empty. In
+JSON, blobs become hex strings. A failed statement prints the error with
+its position to stderr and exits with status 1.
+
+### Inspecting a file
 
 ```
 java -jar flix.jar run -- info test/fixtures/Chinook_Sqlite.sqlite
@@ -84,9 +146,9 @@ CREATE TABLE [Album]
 CREATE INDEX [IFK_AlbumArtistId] ON [Album] ([ArtistId]);
 ```
 
-Exit status is 1 when the database cannot be opened and 2 for bad arguments.
-Only UTF-8 databases are accepted; UTF-16 files are rejected with a clear
-error.
+Exit status is 1 when the database cannot be opened or a one-shot statement
+fails, and 2 for bad arguments. Only UTF-8 databases are accepted; UTF-16
+files are rejected with a clear error.
 
 ## Layout
 
@@ -119,7 +181,7 @@ src/SqlSlop/Plan.flix       binder and planner: names -> row slots across joined
 src/SqlSlop/Exec.flix       push-based operators over Emit[Row]: Scan, Lookup, Filter, NestedLoop,
                             Aggregate, Sort, Project, Distinct, Limit
 tools/golden.py             runs tools/golden_queries.txt through Python's sqlite3 -> test/golden/chinook.json
-src/SqlSlop/Cli.flix        command line
+src/SqlSlop/Cli.flix        command line: REPL, dot-commands, table/csv/json output
 src/Main.flix               entry point
 tools/mkfixtures.py         generates test/Fixtures.flix and test/fixtures/pagesize64k.db
 tools/fetch_chinook.sh      re-downloads the Chinook reference database and checks its SHA-256
@@ -193,4 +255,6 @@ Three kinds of tests:
   line in that file.
 
 Regenerate fixtures with `python3 tools/mkfixtures.py` from the repository
-root.
+root. The whole suite, golden queries included, runs in well under a
+minute on the 1 MB Chinook file (about 45 s on a laptop, most of it the
+110 golden queries); CI runs `check` and `test` on every push.

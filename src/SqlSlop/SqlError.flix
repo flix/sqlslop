@@ -17,6 +17,30 @@ pub mod SqlSlop.SqlError {
     }
 
     ///
+    /// Renders `e` for the user. A parse error shows the line of `sql` it
+    /// occurred on with a caret under the position:
+    ///
+    /// ```
+    /// Error: parse error: expected FROM, found 'frm'
+    ///   SELECT * frm t
+    ///            ^
+    /// ```
+    ///
+    pub def render(sql: String, e: SqlError): String = match e {
+        case SqlError.Parse(msg, pos) =>
+            let before = String.takeLeft(Int32.min(pos, String.length(sql)), sql);
+            let lineStart = match String.indexOfRight(substr = "\n", before) { case Some(i) => i + 1 case None => 0 };
+            let lineEnd = match String.indexOf(substr = "\n", String.dropLeft(lineStart, sql)) {
+                case Some(i) => lineStart + i
+                case None    => String.length(sql)
+            };
+            let line = String.slice(start = lineStart, end = lineEnd, sql);
+            let caret = String.repeat(pos - lineStart, " ") + "^";
+            "Error: parse error: ${msg}\n  ${line}\n  ${caret}\n"
+        case _ => "Error: ${message(e)}\n"
+    }
+
+    ///
     /// Returns a one-line, human-readable description of `e`.
     ///
     pub def message(e: SqlError): String = match e {
