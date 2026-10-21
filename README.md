@@ -14,7 +14,8 @@ milestones.
 | M2 `Record`, table b-tree scan (leaf and interior pages), `sqlite_schema`, `tables`/`schema` commands | done |
 | M3 overflow chains, rowid seek, page cache in the CLI | done |
 | M4 SQL lexer/parser for `SELECT` and `CREATE TABLE/INDEX`, column binding (affinity, rowid alias) | done |
-| M5 `Eval` + `Exec`: scan, `WHERE`, projection, `ORDER BY`, `LIMIT`, scalar functions | next |
+| M5 `Eval` + `Exec`: single-table `SELECT` with `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`, scalar functions; golden tests vs Python | done |
+| M6 `GROUP BY`/`HAVING`, aggregates, `DISTINCT`, joins | next |
 
 ## Usage
 
@@ -41,6 +42,18 @@ change counter       31278
 auto vacuum          none
 default cache size   0
 written by sqlite    3.36.0
+```
+
+```
+java -jar flix.jar run -- test/fixtures/Chinook_Sqlite.sqlite "SELECT TrackId, Name, UnitPrice FROM Track WHERE AlbumId = 1 ORDER BY TrackId LIMIT 3"
+```
+
+```
+TrackId  Name                                     UnitPrice
+-------  ---------------------------------------  ---------
+1        For Those About To Rock (We Salute You)  0.99
+6        Put The Finger On You                    0.99
+7        Let's Get It Up                          0.99
 ```
 
 ```
@@ -88,6 +101,11 @@ src/SqlSlop/Sql/Lexer.flix  tokenizer: words, quoted identifiers ("x", `x`, [x])
 src/SqlSlop/Sql/Ast.flix    expressions, SELECT, CREATE TABLE/INDEX, and a canonical printer
 src/SqlSlop/Sql/Cursor.flix eff Cursor { peek, peekAt, position, advance } for the parser state
 src/SqlSlop/Sql/Parser.flix recursive-descent parser with SQLite's precedence; errors carry positions
+src/SqlSlop/Eval.flix       value semantics: storage-class order, 3-valued logic, affinity, arithmetic
+                            with overflow-to-real, %!.15g real formatting, LIKE, scalar functions
+src/SqlSlop/Plan.flix       binder and planner: names -> row slots, rowid = k -> Lookup, else Scan
+src/SqlSlop/Exec.flix       push-based operators over Emit[Row]: Scan, Lookup, Filter, Sort, Limit, Project
+tools/golden.py             runs tools/golden_queries.txt through Python's sqlite3 -> test/golden/chinook.json
 src/SqlSlop/Cli.flix        command line
 src/Main.flix               entry point
 tools/mkfixtures.py         generates test/Fixtures.flix and test/fixtures/pagesize64k.db
@@ -115,7 +133,14 @@ java -jar flix.jar check
 java -jar flix.jar test
 ```
 
-The SQL subset parsed so far (nothing executes it yet):
+The SQL subset that runs so far is single-table `SELECT` with `WHERE`,
+`ORDER BY` (by expression, alias or column number), `LIMIT`/`OFFSET`, the
+full expression grammar below, and the scalar functions `length, upper,
+lower, abs, coalesce, ifnull, nullif, typeof, substr, instr, trim, ltrim,
+rtrim, round, hex, replace, quote, min, max`. `WHERE rowid = k` (or the
+INTEGER PRIMARY KEY column) becomes a b-tree seek. Parsed but not yet
+executed: `DISTINCT`, `GROUP BY`/`HAVING`, aggregates and joins. The full
+grammar:
 
 ```
 SELECT [DISTINCT] cols FROM t [AS a] {[LEFT|INNER|CROSS] JOIN u [ON e] | , u}
@@ -141,6 +166,11 @@ Three kinds of tests:
 - The unmodified Chinook database (`test/fixtures/Chinook_Sqlite.sqlite`,
   MIT, from `lerocha/chinook-database` v1.4.5), a file written by SQLite
   itself with freelist pages, autoindexes and table-level constraints.
+- Differential golden tests: every query in `tools/golden_queries.txt` is
+  run by Python's `sqlite3` (`python3 tools/golden.py` writes
+  `test/golden/chinook.json`) and the engine must reproduce the column
+  names and every row bit-exactly, reals included. Adding a query is one
+  line in that file.
 
 Regenerate fixtures with `python3 tools/mkfixtures.py` from the repository
 root.

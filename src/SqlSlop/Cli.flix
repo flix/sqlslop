@@ -5,6 +5,7 @@
 /// sqlslop info <db>            print the database header
 /// sqlslop tables <db>          list the tables
 /// sqlslop schema <db> [name]   print CREATE statements
+/// sqlslop <db> "<sql>"         run one SELECT and print the rows
 /// sqlslop --version
 /// sqlslop --help
 /// ```
@@ -14,6 +15,8 @@ pub mod SqlSlop.Cli {
     use Fs.FileRead
     use Sys.Console
     use Sys.Exit
+    use SqlSlop.Eval
+    use SqlSlop.Exec
     use SqlSlop.Fail
     use SqlSlop.Header
     use SqlSlop.Header.Header
@@ -21,6 +24,7 @@ pub mod SqlSlop.Cli {
     use SqlSlop.Schema
     use SqlSlop.SqlError
     use SqlSlop.SqlError.SqlError
+    use SqlSlop.Value.Value
 
     ///
     /// Runs the command line given by `args` (without the program name).
@@ -30,6 +34,7 @@ pub mod SqlSlop.Cli {
         case "tables" :: path :: Nil => tables(path)
         case "schema" :: path :: Nil => schema(path, None)
         case "schema" :: path :: name :: Nil => schema(path, Some(name))
+        case path :: sql :: Nil    => runQuery(path, sql)
         case "--version" :: Nil    => Console.println("sqlslop ${SqlSlop.version()}")
         case "--help" :: Nil       => Console.println(usage())
         case "-h" :: Nil           => Console.println(usage())
@@ -48,6 +53,7 @@ pub mod SqlSlop.Cli {
             "usage: sqlslop info <db>            print the database header" ::
             "       sqlslop tables <db>          list the tables" ::
             "       sqlslop schema <db> [name]   print the CREATE statements, or those of one table" ::
+            "       sqlslop <db> \"<sql>\"         run one SELECT statement" ::
             "       sqlslop --version" ::
             "       sqlslop --help" :: Nil)
 
@@ -105,6 +111,37 @@ pub mod SqlSlop.Cli {
                 }
             }
         }
+
+    ///
+    /// Runs one SELECT and prints the result as an aligned table.
+    ///
+    def runQuery(path: String, sql: String): Unit \ {Console, Exit, FileRead} =
+        let result = run {
+            Exec.runSql(sql)
+        } with Pager.withCache
+          with Pager.runWithFileRead(path)
+          with Fail.toResult;
+        match result {
+            case Ok((columns, rows)) => Console.print(formatTable(columns, rows))
+            case Err(e)              => fatal(path, e)
+        }
+
+    ///
+    /// Renders rows as a table with a header and a rule, NULL shown as empty.
+    ///
+    pub def formatTable(columns: Vector[String], rows: List[Vector[Value]]): String =
+        let cell = v -> match v {
+            case Value.Null    => ""
+            case Value.Blob(_) => SqlSlop.Value.show(v)
+            case _             => Option.getWithDefault("", Eval.toText(v))
+        };
+        let texts = List.map(r -> Vector.map(cell, r), rows);
+        let widths = List.foldLeft((ws, r) -> Vector.mapWithIndex((i, w) -> Int32.max(w, String.length(Vector.get(i, r))), ws),
+            Vector.map(String.length, columns), texts);
+        let line = r -> Vector.mapWithIndex((i, c) -> String.padRight(Vector.get(i, widths), ' ', c), r) |> Vector.toList |> String.intercalate("  ") |> String.trimRight;
+        let header = line(columns);
+        let rule = Vector.map(w -> String.repeat(w, "-"), widths) |> Vector.toList |> String.intercalate("  ");
+        String.unlines(header :: rule :: List.map(line, texts))
 
     def printSql(entries: List[Schema.Entry]): Unit \ Console =
         List.forEach(e -> match e#sql {

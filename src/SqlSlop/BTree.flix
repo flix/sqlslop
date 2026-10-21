@@ -102,6 +102,17 @@ pub mod SqlSlop.BTree {
         }
 
     ///
+    /// Calls `f` on every row of the table b-tree rooted at `root`, in rowid
+    /// order. This bridges `Emit[Row]` to callers that emit a different type.
+    ///
+    pub def forEachRow(root: Int32, f: Row -> Unit \ ef): Unit \ {ef, Pager, Fail} =
+        run {
+            tableScan(root)
+        } with handler Emit {
+            def emit(row, k) = { f(row); k() }
+        }
+
+    ///
     /// Looks up `rowid` in the table b-tree rooted at `root`, descending by
     /// binary search over the keys of each page. Returns the record payload.
     ///

@@ -1,0 +1,1300 @@
+[
+ {
+  "sql": "SELECT TrackId, Name, UnitPrice FROM Track WHERE TrackId <= 5 ORDER BY TrackId",
+  "columns": [
+   "TrackId",
+   "Name",
+   "UnitPrice"
+  ],
+  "rows": [
+   [
+    1,
+    "For Those About To Rock (We Salute You)",
+    {
+     "real": "0.99"
+    }
+   ],
+   [
+    2,
+    "Balls to the Wall",
+    {
+     "real": "0.99"
+    }
+   ],
+   [
+    3,
+    "Fast As a Shark",
+    {
+     "real": "0.99"
+    }
+   ],
+   [
+    4,
+    "Restless and Wild",
+    {
+     "real": "0.99"
+    }
+   ],
+   [
+    5,
+    "Princess of the Dawn",
+    {
+     "real": "0.99"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name, Composer FROM Track WHERE Composer IS NULL ORDER BY TrackId LIMIT 5",
+  "columns": [
+   "Name",
+   "Composer"
+  ],
+  "rows": [
+   [
+    "Balls to the Wall",
+    null
+   ],
+   [
+    "Desafinado",
+    null
+   ],
+   [
+    "Garota De Ipanema",
+    null
+   ],
+   [
+    "Samba De Uma Nota Só (One Note Samba)",
+    null
+   ],
+   [
+    "Por Causa De Você",
+    null
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ArtistId, Name FROM Artist WHERE Name LIKE '%jobim%' ORDER BY ArtistId",
+  "columns": [
+   "ArtistId",
+   "Name"
+  ],
+  "rows": [
+   [
+    6,
+    "Antônio Carlos Jobim"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE ArtistId BETWEEN 10 AND 15 ORDER BY Name DESC",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "Buddy Guy"
+   ],
+   [
+    "Bruce Dickinson"
+   ],
+   [
+    "Body Count"
+   ],
+   [
+    "Black Sabbath"
+   ],
+   [
+    "Black Label Society"
+   ],
+   [
+    "Billy Cobham"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId, Name, Milliseconds / 1000 AS seconds FROM Track WHERE Milliseconds > 1000000 ORDER BY Milliseconds DESC, TrackId LIMIT 3",
+  "columns": [
+   "TrackId",
+   "Name",
+   "seconds"
+  ],
+  "rows": [
+   [
+    2820,
+    "Occupation / Precipice",
+    5286
+   ],
+   [
+    3224,
+    "Through a Looking Glass",
+    5088
+   ],
+   [
+    3244,
+    "Greetings from Earth, Pt. 1",
+    2960
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT InvoiceId, Total, Total * 2 AS doubled FROM Invoice WHERE Total > 20 ORDER BY Total DESC, InvoiceId",
+  "columns": [
+   "InvoiceId",
+   "Total",
+   "doubled"
+  ],
+  "rows": [
+   [
+    404,
+    {
+     "real": "25.86"
+    },
+    {
+     "real": "51.72"
+    }
+   ],
+   [
+    299,
+    {
+     "real": "23.86"
+    },
+    {
+     "real": "47.72"
+    }
+   ],
+   [
+    96,
+    {
+     "real": "21.86"
+    },
+    {
+     "real": "43.72"
+    }
+   ],
+   [
+    194,
+    {
+     "real": "21.86"
+    },
+    {
+     "real": "43.72"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT CustomerId, FirstName || ' ' || LastName AS fullname, Country FROM Customer WHERE Country IN ('Brazil', 'Norway') ORDER BY CustomerId",
+  "columns": [
+   "CustomerId",
+   "fullname",
+   "Country"
+  ],
+  "rows": [
+   [
+    1,
+    "Luís Gonçalves",
+    "Brazil"
+   ],
+   [
+    4,
+    "Bjørn Hansen",
+    "Norway"
+   ],
+   [
+    10,
+    "Eduardo Martins",
+    "Brazil"
+   ],
+   [
+    11,
+    "Alexandre Rocha",
+    "Brazil"
+   ],
+   [
+    12,
+    "Roberto Almeida",
+    "Brazil"
+   ],
+   [
+    13,
+    "Fernanda Ramos",
+    "Brazil"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT EmployeeId, FirstName, ReportsTo FROM Employee ORDER BY ReportsTo DESC, EmployeeId",
+  "columns": [
+   "EmployeeId",
+   "FirstName",
+   "ReportsTo"
+  ],
+  "rows": [
+   [
+    7,
+    "Robert",
+    6
+   ],
+   [
+    8,
+    "Laura",
+    6
+   ],
+   [
+    3,
+    "Jane",
+    2
+   ],
+   [
+    4,
+    "Margaret",
+    2
+   ],
+   [
+    5,
+    "Steve",
+    2
+   ],
+   [
+    2,
+    "Nancy",
+    1
+   ],
+   [
+    6,
+    "Michael",
+    1
+   ],
+   [
+    1,
+    "Andrew",
+    null
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT EmployeeId, ReportsTo FROM Employee ORDER BY ReportsTo, EmployeeId",
+  "columns": [
+   "EmployeeId",
+   "ReportsTo"
+  ],
+  "rows": [
+   [
+    1,
+    null
+   ],
+   [
+    2,
+    1
+   ],
+   [
+    6,
+    1
+   ],
+   [
+    3,
+    2
+   ],
+   [
+    4,
+    2
+   ],
+   [
+    5,
+    2
+   ],
+   [
+    7,
+    6
+   ],
+   [
+    8,
+    6
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId, upper(Name) AS up, length(Name) AS len FROM Track WHERE TrackId IN (1, 2, 3) ORDER BY TrackId",
+  "columns": [
+   "TrackId",
+   "up",
+   "len"
+  ],
+  "rows": [
+   [
+    1,
+    "FOR THOSE ABOUT TO ROCK (WE SALUTE YOU)",
+    39
+   ],
+   [
+    2,
+    "BALLS TO THE WALL",
+    17
+   ],
+   [
+    3,
+    "FAST AS A SHARK",
+    15
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name, CASE WHEN UnitPrice > 1 THEN 'premium' ELSE 'standard' END AS tier FROM Track WHERE TrackId > 3500 ORDER BY TrackId",
+  "columns": [
+   "Name",
+   "tier"
+  ],
+  "rows": [
+   [
+    "L'orfeo, Act 3, Sinfonia (Orchestra)",
+    "standard"
+   ],
+   [
+    "Quintet for Horn, Violin, 2 Violas, and Cello in E Flat Major, K. 407/386c: III. Allegro",
+    "standard"
+   ],
+   [
+    "Koyaanisqatsi",
+    "standard"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId, Name FROM Track WHERE Name LIKE 'a_c%' ORDER BY TrackId LIMIT 5",
+  "columns": [
+   "TrackId",
+   "Name"
+  ],
+  "rows": [
+   [
+    298,
+    "A Cor Do Sol"
+   ],
+   [
+    311,
+    "A Cor Do Sol"
+   ],
+   [
+    793,
+    "A Castle Full Of Rascals"
+   ],
+   [
+    873,
+    "A Carta"
+   ],
+   [
+    1507,
+    "Alcohol"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT * FROM Genre WHERE GenreId > 20 ORDER BY GenreId",
+  "columns": [
+   "GenreId",
+   "Name"
+  ],
+  "rows": [
+   [
+    21,
+    "Drama"
+   ],
+   [
+    22,
+    "Comedy"
+   ],
+   [
+    23,
+    "Alternative"
+   ],
+   [
+    24,
+    "Classical"
+   ],
+   [
+    25,
+    "Opera"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT * FROM MediaType ORDER BY MediaTypeId",
+  "columns": [
+   "MediaTypeId",
+   "Name"
+  ],
+  "rows": [
+   [
+    1,
+    "MPEG audio file"
+   ],
+   [
+    2,
+    "Protected AAC audio file"
+   ],
+   [
+    3,
+    "Protected MPEG-4 video file"
+   ],
+   [
+    4,
+    "Purchased AAC audio file"
+   ],
+   [
+    5,
+    "AAC audio file"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Title FROM Album WHERE ArtistId = 1 ORDER BY Title",
+  "columns": [
+   "Title"
+  ],
+  "rows": [
+   [
+    "For Those About To Rock We Salute You"
+   ],
+   [
+    "Let There Be Rock"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId, Name FROM Track WHERE rowid = 3503",
+  "columns": [
+   "TrackId",
+   "Name"
+  ],
+  "rows": [
+   [
+    3503,
+    "Koyaanisqatsi"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId, Name FROM Track WHERE 2 = TrackId",
+  "columns": [
+   "TrackId",
+   "Name"
+  ],
+  "rows": [
+   [
+    2,
+    "Balls to the Wall"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId FROM Track WHERE TrackId = 1000000",
+  "columns": [
+   "TrackId"
+  ],
+  "rows": []
+ },
+ {
+  "sql": "SELECT InvoiceId, InvoiceDate, BillingCity FROM Invoice WHERE BillingCountry = 'Germany' AND Total >= 5 ORDER BY InvoiceId LIMIT 5 OFFSET 2",
+  "columns": [
+   "InvoiceId",
+   "InvoiceDate",
+   "BillingCity"
+  ],
+  "rows": [
+   [
+    52,
+    "2009-08-08 00:00:00",
+    "Berlin"
+   ],
+   [
+    67,
+    "2009-10-12 00:00:00",
+    "Stuttgart"
+   ],
+   [
+    95,
+    "2010-02-13 00:00:00",
+    "Berlin"
+   ],
+   [
+    138,
+    "2010-08-23 00:00:00",
+    "Frankfurt"
+   ],
+   [
+    193,
+    "2011-04-23 00:00:00",
+    "Frankfurt"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT InvoiceId FROM Invoice WHERE BillingCountry = 'Germany' ORDER BY InvoiceId LIMIT 2, 3",
+  "columns": [
+   "InvoiceId"
+  ],
+  "rows": [
+   [
+    7
+   ],
+   [
+    12
+   ],
+   [
+    29
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name, UnitPrice FROM Track WHERE UnitPrice = 1.99 ORDER BY TrackId LIMIT 3",
+  "columns": [
+   "Name",
+   "UnitPrice"
+  ],
+  "rows": [
+   [
+    "Battlestar Galactica: The Story So Far",
+    {
+     "real": "1.99"
+    }
+   ],
+   [
+    "Occupation / Precipice",
+    {
+     "real": "1.99"
+    }
+   ],
+   [
+    "Exodus, Pt. 1",
+    {
+     "real": "1.99"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Track WHERE UnitPrice = '0.99' ORDER BY TrackId LIMIT 2",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "For Those About To Rock (We Salute You)"
+   ],
+   [
+    "Balls to the Wall"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId FROM Track WHERE TrackId = '7'",
+  "columns": [
+   "TrackId"
+  ],
+  "rows": [
+   [
+    7
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE ArtistId = '12abc'",
+  "columns": [
+   "Name"
+  ],
+  "rows": []
+ },
+ {
+  "sql": "SELECT CustomerId, Fax FROM Customer WHERE Fax IS NOT NULL ORDER BY CustomerId LIMIT 3",
+  "columns": [
+   "CustomerId",
+   "Fax"
+  ],
+  "rows": [
+   [
+    1,
+    "+55 (12) 3923-5566"
+   ],
+   [
+    5,
+    "+420 2 4172 5555"
+   ],
+   [
+    10,
+    "+55 (11) 3033-4564"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE Name > 'Z' ORDER BY Name",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "Zeca Pagodinho"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE Name < 'Ab' ORDER BY Name",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "A Cor Do Som"
+   ],
+   [
+    "AC/DC"
+   ],
+   [
+    "Aaron Copland & London Symphony Orchestra"
+   ],
+   [
+    "Aaron Goldberg"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT 1 + 1 AS two, 'a' || 'b' AS ab, 7 / 2 AS q, 7 % 3 AS r, -5 AS neg, 1.5 * 2 AS r2, 1 / 0 AS dz, 9223372036854775807 + 1 AS ovf, '3' + 4 AS tn, 'abc' + 1 AS bad, 5 / 2.0 AS rd",
+  "columns": [
+   "two",
+   "ab",
+   "q",
+   "r",
+   "neg",
+   "r2",
+   "dz",
+   "ovf",
+   "tn",
+   "bad",
+   "rd"
+  ],
+  "rows": [
+   [
+    2,
+    "ab",
+    3,
+    1,
+    -5,
+    {
+     "real": "3.0"
+    },
+    null,
+    {
+     "real": "9.223372036854776e+18"
+    },
+    7,
+    1,
+    {
+     "real": "2.5"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT NULL AS n, NULL = NULL AS eq, NULL IS NULL AS isn, 1 IS NOT NULL AS inn, NOT NULL AS nn, 1 AND NULL AS an, 0 AND NULL AS az, 1 OR NULL AS o, 0 OR NULL AS oz, 2 < 3 AS lt, 'a' < 'b' AS slt, 1 < 'a' AS nlt, 'a' < x'00' AS tlb",
+  "columns": [
+   "n",
+   "eq",
+   "isn",
+   "inn",
+   "nn",
+   "an",
+   "az",
+   "o",
+   "oz",
+   "lt",
+   "slt",
+   "nlt",
+   "tlb"
+  ],
+  "rows": [
+   [
+    null,
+    null,
+    1,
+    1,
+    null,
+    null,
+    0,
+    1,
+    null,
+    1,
+    1,
+    1,
+    1
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT typeof(TrackId) AS t1, typeof(Name) AS t2, typeof(UnitPrice) AS t3, typeof(Composer) AS t4, typeof(1.0) AS t5, typeof(x'00') AS t6 FROM Track WHERE TrackId = 2",
+  "columns": [
+   "t1",
+   "t2",
+   "t3",
+   "t4",
+   "t5",
+   "t6"
+  ],
+  "rows": [
+   [
+    "integer",
+    "text",
+    "real",
+    "null",
+    "real",
+    "blob"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT substr(Name, 1, 3) AS s, substr(Name, -4) AS e, substr(Name, 2) AS d, instr(Name, 'o') AS i, trim('  x  ') AS t, round(UnitPrice, 1) AS r, round(2.5) AS r2, abs(-3) AS a, abs(-1.5) AS ar, coalesce(Composer, 'none') AS c, ifnull(Composer, 'n') AS n, nullif(1, 1) AS z, nullif(1, 2) AS nz, hex(TrackId) AS h, hex('ab') AS hs, lower(Name) AS lo, replace(Name, 'a', '@') AS rp, min(3, 1, 2) AS mn, max(3, 1, 2) AS mx, length(Composer) AS ln, ltrim('xxhixx', 'x') AS lt, rtrim('xxhixx', 'x') AS rt, trim('xxhixx', 'x') AS tt, quote(Name) AS q, quote(UnitPrice) AS qr, quote(NULL) AS qn FROM Track WHERE TrackId = 2",
+  "columns": [
+   "s",
+   "e",
+   "d",
+   "i",
+   "t",
+   "r",
+   "r2",
+   "a",
+   "ar",
+   "c",
+   "n",
+   "z",
+   "nz",
+   "h",
+   "hs",
+   "lo",
+   "rp",
+   "mn",
+   "mx",
+   "ln",
+   "lt",
+   "rt",
+   "tt",
+   "q",
+   "qr",
+   "qn"
+  ],
+  "rows": [
+   [
+    "Bal",
+    "Wall",
+    "alls to the Wall",
+    8,
+    "x",
+    {
+     "real": "1.0"
+    },
+    {
+     "real": "3.0"
+    },
+    3,
+    {
+     "real": "1.5"
+    },
+    "none",
+    "n",
+    null,
+    1,
+    "32",
+    "6162",
+    "balls to the wall",
+    "B@lls to the W@ll",
+    1,
+    3,
+    null,
+    "hixx",
+    "xxhi",
+    "hi",
+    "'Balls to the Wall'",
+    "0.99",
+    "NULL"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT CAST(UnitPrice AS INTEGER) AS i, CAST(TrackId AS TEXT) AS t, CAST('12abc' AS INTEGER) AS p, CAST(3.7 AS INTEGER) AS tr, CAST(-3.7 AS INT) AS ntr, CAST('1.5' AS REAL) AS r, CAST(5 AS REAL) AS ir, CAST('3.0e+5' AS NUMERIC) AS num, CAST(UnitPrice AS TEXT) AS rt, CAST('abc' AS BLOB) AS b, CAST(x'4142' AS TEXT) AS bt FROM Track WHERE TrackId = 1",
+  "columns": [
+   "i",
+   "t",
+   "p",
+   "tr",
+   "ntr",
+   "r",
+   "ir",
+   "num",
+   "rt",
+   "b",
+   "bt"
+  ],
+  "rows": [
+   [
+    0,
+    "1",
+    12,
+    3,
+    -3,
+    {
+     "real": "1.5"
+    },
+    {
+     "real": "5.0"
+    },
+    300000,
+    "0.99",
+    {
+     "blob": "616263"
+    },
+    "AB"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Playlist ORDER BY Name, PlaylistId",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "90’s Music"
+   ],
+   [
+    "Audiobooks"
+   ],
+   [
+    "Audiobooks"
+   ],
+   [
+    "Brazilian Music"
+   ],
+   [
+    "Classical"
+   ],
+   [
+    "Classical 101 - Deep Cuts"
+   ],
+   [
+    "Classical 101 - Next Steps"
+   ],
+   [
+    "Classical 101 - The Basics"
+   ],
+   [
+    "Grunge"
+   ],
+   [
+    "Heavy Metal Classic"
+   ],
+   [
+    "Movies"
+   ],
+   [
+    "Movies"
+   ],
+   [
+    "Music"
+   ],
+   [
+    "Music"
+   ],
+   [
+    "Music Videos"
+   ],
+   [
+    "On-The-Go 1"
+   ],
+   [
+    "TV Shows"
+   ],
+   [
+    "TV Shows"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT BillingCountry FROM Invoice WHERE InvoiceId < 10 ORDER BY 1 DESC, InvoiceId",
+  "columns": [
+   "BillingCountry"
+  ],
+  "rows": [
+   [
+    "USA"
+   ],
+   [
+    "Norway"
+   ],
+   [
+    "Germany"
+   ],
+   [
+    "Germany"
+   ],
+   [
+    "Germany"
+   ],
+   [
+    "France"
+   ],
+   [
+    "France"
+   ],
+   [
+    "Canada"
+   ],
+   [
+    "Belgium"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name AS n, UnitPrice AS p FROM Track WHERE TrackId < 4 ORDER BY p DESC, n",
+  "columns": [
+   "n",
+   "p"
+  ],
+  "rows": [
+   [
+    "Balls to the Wall",
+    {
+     "real": "0.99"
+    }
+   ],
+   [
+    "Fast As a Shark",
+    {
+     "real": "0.99"
+    }
+   ],
+   [
+    "For Those About To Rock (We Salute You)",
+    {
+     "real": "0.99"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId, Name FROM Track WHERE Name LIKE '%\\%%' ESCAPE '\\' ORDER BY TrackId",
+  "columns": [
+   "TrackId",
+   "Name"
+  ],
+  "rows": [
+   [
+    2242,
+    "100% HardCore"
+   ],
+   [
+    3166,
+    ".07%"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId, Name FROM Track WHERE Name LIKE 'AC/DC%' OR Name LIKE '%(live)' ORDER BY TrackId LIMIT 4",
+  "columns": [
+   "TrackId",
+   "Name"
+  ],
+  "rows": [
+   [
+    610,
+    "My Funny Valentine (Live)"
+   ],
+   [
+    615,
+    "Little Church (Live)"
+   ],
+   [
+    617,
+    "Jean Pierre (Live)"
+   ],
+   [
+    1087,
+    "Introdução (Live)"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId, Name FROM Track WHERE NOT Name LIKE '%a%' AND Name NOT LIKE '%e%' ORDER BY TrackId LIMIT 4",
+  "columns": [
+   "TrackId",
+   "Name"
+  ],
+  "rows": [
+   [
+    11,
+    "C.O.D."
+   ],
+   [
+    15,
+    "Go Down"
+   ],
+   [
+    29,
+    "Cryin'"
+   ],
+   [
+    42,
+    "Right Through You"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE Name IN ('AC/DC', 'Accept', 'Nobody') ORDER BY ArtistId",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "AC/DC"
+   ],
+   [
+    "Accept"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ArtistId FROM Artist WHERE ArtistId NOT IN (1, 2, 3) ORDER BY ArtistId LIMIT 3",
+  "columns": [
+   "ArtistId"
+  ],
+  "rows": [
+   [
+    4
+   ],
+   [
+    5
+   ],
+   [
+    6
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Total, Total || '' AS text, Total + 0 AS num FROM Invoice WHERE InvoiceId IN (1, 2, 3, 100) ORDER BY InvoiceId",
+  "columns": [
+   "Total",
+   "text",
+   "num"
+  ],
+  "rows": [
+   [
+    {
+     "real": "1.98"
+    },
+    "1.98",
+    {
+     "real": "1.98"
+    }
+   ],
+   [
+    {
+     "real": "3.96"
+    },
+    "3.96",
+    {
+     "real": "3.96"
+    }
+   ],
+   [
+    {
+     "real": "5.94"
+    },
+    "5.94",
+    {
+     "real": "5.94"
+    }
+   ],
+   [
+    {
+     "real": "3.96"
+    },
+    "3.96",
+    {
+     "real": "3.96"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Milliseconds, Milliseconds * 1.0 / 60000 AS minutes, Milliseconds % 1000 AS ms FROM Track WHERE TrackId IN (1, 2) ORDER BY TrackId",
+  "columns": [
+   "Milliseconds",
+   "minutes",
+   "ms"
+  ],
+  "rows": [
+   [
+    343719,
+    {
+     "real": "5.72865"
+    },
+    719
+   ],
+   [
+    342562,
+    {
+     "real": "5.709366666666667"
+    },
+    562
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT 0.1 + 0.2 AS sum1, 1e300 * 10 AS big, 1.0 / 3 AS third, 100.0 AS hundred, -0.0 AS negzero, 1e-5 AS small, 123456789012345678 * 1.0 AS large, 2.5e15 AS fifteen, 1e15 AS edge",
+  "columns": [
+   "sum1",
+   "big",
+   "third",
+   "hundred",
+   "negzero",
+   "small",
+   "large",
+   "fifteen",
+   "edge"
+  ],
+  "rows": [
+   [
+    {
+     "real": "0.30000000000000004"
+    },
+    {
+     "real": "1e+301"
+    },
+    {
+     "real": "0.3333333333333333"
+    },
+    {
+     "real": "100.0"
+    },
+    {
+     "real": "-0.0"
+    },
+    {
+     "real": "1e-05"
+    },
+    {
+     "real": "1.2345678901234568e+17"
+    },
+    {
+     "real": "2500000000000000.0"
+    },
+    {
+     "real": "1000000000000000.0"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT (0.1 + 0.2) || '' AS sum1, (1e300 * 10) || '' AS big, (1.0 / 3) || '' AS third, 100.0 || '' AS hundred, 1e-5 || '' AS small, 2.5e15 || '' AS fifteen, 1e15 || '' AS edge, 123456.789 || '' AS mid, 0.000123 || '' AS tiny, 1e16 || '' AS sixteen",
+  "columns": [
+   "sum1",
+   "big",
+   "third",
+   "hundred",
+   "small",
+   "fifteen",
+   "edge",
+   "mid",
+   "tiny",
+   "sixteen"
+  ],
+  "rows": [
+   [
+    "0.3",
+    "1.0e+301",
+    "0.333333333333333",
+    "100.0",
+    "1.0e-05",
+    "2.5e+15",
+    "1.0e+15",
+    "123456.789",
+    "0.000123",
+    "1.0e+16"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT CustomerId, Company FROM Customer WHERE Company IS NULL AND CustomerId < 15 ORDER BY CustomerId",
+  "columns": [
+   "CustomerId",
+   "Company"
+  ],
+  "rows": [
+   [
+    2,
+    null
+   ],
+   [
+    3,
+    null
+   ],
+   [
+    4,
+    null
+   ],
+   [
+    6,
+    null
+   ],
+   [
+    7,
+    null
+   ],
+   [
+    8,
+    null
+   ],
+   [
+    9,
+    null
+   ],
+   [
+    13,
+    null
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT EmployeeId, LastName, HireDate FROM Employee WHERE HireDate < '2003-01-01' ORDER BY HireDate, EmployeeId",
+  "columns": [
+   "EmployeeId",
+   "LastName",
+   "HireDate"
+  ],
+  "rows": [
+   [
+    3,
+    "Peacock",
+    "2002-04-01 00:00:00"
+   ],
+   [
+    2,
+    "Edwards",
+    "2002-05-01 00:00:00"
+   ],
+   [
+    1,
+    "Adams",
+    "2002-08-14 00:00:00"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) FROM Track",
+  "columns": [
+   "COUNT(*)"
+  ],
+  "rows": [
+   [
+    3503
+   ]
+  ]
+ }
+]
