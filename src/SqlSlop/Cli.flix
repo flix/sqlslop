@@ -58,7 +58,8 @@ pub mod SqlSlop.Cli {
     def info(path: String): Unit \ {Console, Exit, FileRead} =
         let result = run {
             Pager.header()
-        } with Pager.runWithFileRead(path)
+        } with Pager.withCache
+          with Pager.runWithFileRead(path)
           with Fail.toResult;
         match result {
             case Ok(h)  => Console.print(formatInfo(path, h))
@@ -71,7 +72,8 @@ pub mod SqlSlop.Cli {
     def tables(path: String): Unit \ {Console, Exit, FileRead} =
         let result = run {
             Schema.load()
-        } with Pager.runWithFileRead(path)
+        } with Pager.withCache
+          with Pager.runWithFileRead(path)
           with Fail.toResult;
         match result {
             case Ok(entries) =>
@@ -89,7 +91,8 @@ pub mod SqlSlop.Cli {
     def schema(path: String, name: Option[String]): Unit \ {Console, Exit, FileRead} =
         let result = run {
             Schema.load()
-        } with Pager.runWithFileRead(path)
+        } with Pager.withCache
+          with Pager.runWithFileRead(path)
           with Fail.toResult;
         match result {
             case Err(e) => fatal(path, e)

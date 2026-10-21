@@ -82,7 +82,7 @@ pub mod SqlSlop.BTree {
 
     ///
     /// Walks the table b-tree rooted at `root` in rowid order, emitting
-    /// every `(rowid, payload)`.
+    /// every `(rowid, payload)`. Overflowed payloads are reassembled.
     ///
     pub def tableScan(root: Int32): Unit \ {Emit[Row], Pager, Fail} =
         let page = Pager.page(root);
@@ -102,21 +102,104 @@ pub mod SqlSlop.BTree {
         }
 
     ///
-    /// Decodes the table-leaf cell at `offset`: payload size, rowid, payload.
-    /// Payloads that spill into overflow pages are not supported yet.
+    /// Looks up `rowid` in the table b-tree rooted at `root`, descending by
+    /// binary search over the keys of each page. Returns the record payload.
     ///
-    pub def tableLeafCell(usable: Int32, offset: Int32, page: Vector[Int8]): Row \ Fail =
+    pub def tableSeek(root: Int32, rowid: Int64): Option[Vector[Int8]] \ {Pager, Fail} =
+        let page = Pager.page(root);
+        let hdr = parsePageHeader(root, page);
+        match hdr#pageType {
+            case PageType.TableLeaf =>
+                let i = lowerBound(hdr#cellCount, j -> leafRowid(cellOffset(hdr, j, page), page), rowid);
+                if (i < hdr#cellCount and leafRowid(cellOffset(hdr, i, page), page) == rowid)
+                    Some(snd(tableLeafCell(Pager.usableSize(), cellOffset(hdr, i, page), page)))
+                else
+                    None
+            case PageType.TableInterior =>
+                // Cell i's left child holds rowids <= key i; anything larger is right of it.
+                let i = lowerBound(hdr#cellCount, j -> snd(tableInteriorCell(cellOffset(hdr, j, page), page)), rowid);
+                let child = if (i < hdr#cellCount) fst(tableInteriorCell(cellOffset(hdr, i, page), page)) else hdr#rightmostChild;
+                tableSeek(child, rowid)
+            case other => Fail.corrupt("page ${root} is a ${other} page, expected a table page")
+        }
+
+    ///
+    /// Decodes the table-leaf cell at `offset`: payload size, rowid, payload.
+    /// Payloads larger than the page's local maximum continue in a chain
+    /// of overflow pages, which are read through `Pager` and reassembled.
+    ///
+    pub def tableLeafCell(usable: Int32, offset: Int32, page: Vector[Int8]): Row \ {Pager, Fail} =
         let (payloadSize, n1) = Bytes.varint(offset, page);
         let (rowid, n2) = Bytes.varint(offset + n1, page);
         let start = offset + n1 + n2;
-        let maxLocal = Int32.toInt64(usable - 35);
-        if (payloadSize > maxLocal)
-            Fail.unsupported("payload of ${payloadSize} bytes uses overflow pages (not implemented until milestone 3)")
+        if (payloadSize < 0i64 or payloadSize > 2147483647i64) Fail.corrupt("cell at ${offset} has payload size ${payloadSize}")
         else {
-            let size = Int64.clampToInt32(min = 0, max = Int32.maxValue(), payloadSize);
-            if (start + size > Vector.length(page)) Fail.corrupt("cell payload at ${offset} runs past the end of the page")
-            else (rowid, Bytes.slice(start, size, page))
+            let p = Int64.clampToInt32(min = 0, max = Int32.maxValue(), payloadSize);
+            let local = localPayloadSize(usable, p);
+            if (local == p) {
+                if (start + p > Vector.length(page)) Fail.corrupt("cell payload at ${offset} runs past the end of the page")
+                else (rowid, Bytes.slice(start, p, page))
+            } else {
+                if (start + local + 4 > Vector.length(page)) Fail.corrupt("cell payload at ${offset} runs past the end of the page")
+                else {
+                    let first = Bytes.i32be(start + local, page);
+                    let rest = readOverflow(usable, first, p - local);
+                    (rowid, Vector.append(Bytes.slice(start, local, page), rest))
+                }
+            }
         }
+
+    ///
+    /// How many bytes of a `payload`-byte table-leaf cell are stored on the
+    /// page itself, per the file format's `U`, `P`, `X`, `M`, `K` rule.
+    ///
+    pub def localPayloadSize(usable: Int32, payload: Int32): Int32 =
+        let x = usable - 35;
+        if (payload <= x) payload
+        else {
+            let m = ((usable - 12) * 32) / 255 - 23;
+            let k = m + Int32.remainder(payload - m, usable - 4);
+            if (k <= x) k else m
+        }
+
+    ///
+    /// Follows the overflow chain starting at page `first`, collecting
+    /// `remaining` bytes. Each overflow page starts with the number of the
+    /// next page (0 at the end) followed by `usable - 4` bytes of content.
+    ///
+    def readOverflow(usable: Int32, first: Int32, remaining: Int32): Vector[Int8] \ {Pager, Fail} =
+        let limit = Pager.pageCount();
+        def loop(pageNo, rem, hops, acc) = {
+            if (rem <= 0) Vector.flatten(List.toVector(List.reverse(acc)))
+            else if (pageNo <= 0) Fail.corrupt("overflow chain ends with ${rem} bytes missing")
+            else if (hops > limit) Fail.corrupt("overflow chain starting at page ${first} is cyclic")
+            else {
+                let pg = Pager.page(pageNo);
+                let take = Int32.min(rem, usable - 4);
+                loop(Bytes.i32be(0, pg), rem - take, hops + 1, Bytes.slice(4, take, pg) :: acc)
+            }
+        };
+        loop(first, remaining, 0, Nil)
+
+    ///
+    /// The rowid of the table-leaf cell at `offset`, without its payload.
+    ///
+    def leafRowid(offset: Int32, page: Vector[Int8]): Int64 =
+        let (_, n1) = Bytes.varint(offset, page);
+        fst(Bytes.varint(offset + n1, page))
+
+    ///
+    /// The smallest `i` in `0..n` with `keyAt(i) >= target`, or `n`; keys ascend.
+    ///
+    def lowerBound(n: Int32, keyAt: Int32 -> Int64 \ ef, target: Int64): Int32 \ ef =
+        def go(lo, hi) = {
+            if (lo >= hi) lo
+            else {
+                let mid = lo + (hi - lo) / 2;
+                if (keyAt(mid) < target) go(mid + 1, hi) else go(lo, mid)
+            }
+        };
+        go(0, n)
 
     ///
     /// Decodes the table-interior cell at `offset`: left child page and key.

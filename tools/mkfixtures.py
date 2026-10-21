@@ -66,9 +66,39 @@ def populate_freelist(con):
     con.execute("DROP TABLE gone")
 
 
+def letters(n):
+    """n bytes of cycling lowercase letters, so misaligned reads are visible."""
+    return bytes(97 + j % 26 for j in range(n)).decode()
+
+
+def pattern(n):
+    """n bytes of (7*j + 3) mod 256."""
+    return bytes((7 * j + 3) % 256 for j in range(n))
+
+
+# Record payload sizes P = 4 + len(text) chosen around the local-payload
+# thresholds for U = 512: X = 477, M = 39, K = M + (P - M) % (U - 4).
+# 474 -> P 478 (first overflow, K > X so local = M); 543 -> P 547 (K = M);
+# 556 -> P 560 (K <= X so local = K); then multi-page chains.
+OVERFLOW_LENGTHS = [10, 473, 474, 543, 556, 1500, 3000, 5000]
+
+
 def populate_overflow(con):
     con.execute("CREATE TABLE big(id INTEGER PRIMARY KEY, body TEXT)")
-    con.execute("INSERT INTO big VALUES (1, ?)", ("x" * 1500,))
+    con.executemany("INSERT INTO big VALUES (?, ?)",
+                    [(i + 1, letters(n)) for i, n in enumerate(OVERFLOW_LENGTHS)])
+
+
+LARGE_ROWS = 10000
+LARGE_BLOB = 100000
+
+
+def populate_large(con):
+    con.execute("CREATE TABLE big(id INTEGER PRIMARY KEY, n INTEGER, s TEXT)")
+    con.executemany("INSERT INTO big VALUES (?, ?, ?)",
+                    [(i, i * i, f"row-{i}") for i in range(1, LARGE_ROWS + 1)])
+    con.execute("CREATE TABLE blobs(id INTEGER PRIMARY KEY, data BLOB)")
+    con.execute("INSERT INTO blobs VALUES (1, ?)", (pattern(LARGE_BLOB),))
 
 
 def populate_empty(con):
@@ -154,6 +184,7 @@ def main():
     utf16, utf16_info = build(512, populate_empty, encoding="UTF-16le")
     big, big_info = build(65536, populate_empty, user_version=7)
     assert big_info["page_size"] == 65536
+    large, large_info = build(4096, populate_large)
 
     varints = ",\n        ".join(
         f'("{put_varint(v).hex()}", {v}i64)' for v in VARINTS)
@@ -198,6 +229,40 @@ pub mod Fixtures {{
     pub def pageSize64kUserVersion(): Int32 = {big_info["user_version"]}
 
     ///
+    /// Text lengths of the rows of the `overflow` fixture's table `big`,
+    /// in rowid order. Each text is `overflowText(length)`.
+    ///
+    pub def overflowLengths(): List[Int32] = List#{{{", ".join(str(n) for n in OVERFLOW_LENGTHS)}}}
+
+    ///
+    /// `n` bytes of cycling lowercase letters.
+    ///
+    pub def overflowText(n: Int32): String =
+        String.fromBytes(Vector.init(j -> Int32.clampToInt8(min = -128i8, max = 127i8, 97 + Int32.remainder(j, 26)), n))
+
+    ///
+    /// `test/fixtures/large.db`: 4096-byte pages, table `big` with
+    /// {LARGE_ROWS} rows `(id, id*id, 'row-<id>')` and table `blobs` with one
+    /// {LARGE_BLOB}-byte blob `largePattern({LARGE_BLOB})`.
+    ///
+    pub def largePath(): String = "test/fixtures/large.db"
+
+    pub def largePageCount(): Int32 = {large_info["page_count"]}
+
+    pub def largeRowCount(): Int32 = {LARGE_ROWS}
+
+    pub def largeBlobLength(): Int32 = {LARGE_BLOB}
+
+    ///
+    /// `n` bytes of `(7*j + 3) mod 256`.
+    ///
+    pub def largePattern(n: Int32): Vector[Int8] =
+        Vector.init(j -> {{
+            let v = Int32.remainder(7 * j + 3, 256);
+            Int32.clampToInt8(min = -128i8, max = 127i8, if (v >= 128) v - 256 else v)
+        }}, n)
+
+    ///
     /// Varint test vectors as (hex encoding, value), encoded by SQLite's
     /// own algorithm transcribed into Python.
     ///
@@ -220,9 +285,11 @@ pub mod Fixtures {{
     os.makedirs(os.path.join(ROOT, "test", "fixtures"), exist_ok=True)
     with open(os.path.join(ROOT, "test", "fixtures", "pagesize64k.db"), "wb") as f:
         f.write(big)
+    with open(os.path.join(ROOT, "test", "fixtures", "large.db"), "wb") as f:
+        f.write(large)
     for name, data, info in [("tiny", tiny, tiny_info), ("freelist", freelist, freelist_info),
                              ("overflow", overflow, overflow_info), ("utf16", utf16, utf16_info),
-                             ("pagesize64k", big, big_info)]:
+                             ("pagesize64k", big, big_info), ("large", large, large_info)]:
         print(f"{name:12} {len(data):7} bytes  {info}")
 
 

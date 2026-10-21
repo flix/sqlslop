@@ -143,3 +143,24 @@ def chinookTrackRecords(): Unit \ {Assert, Fs.FileRead} =
       with Fail.toResult;
     Assert.assertEq(expected = Ok((978, Some(3503i64), Some(SqlSlop.Value.Value.Null),
         Some(SqlSlop.Value.Value.Real(0.99f64)), Some(9))), result)
+
+///
+/// Seeking Track rowid 3503 reads at most 3 pages (the tree has 2 levels).
+///
+@Test
+def chinookSeekTrack3503(): Unit \ {Assert, Fs.FileRead} =
+    let result = run {
+        let (payload, reads) = Pager.withCounting(() -> SqlSlop.BTree.tableSeek(409, 3503i64));
+        let name = Option.map(p -> Vector.get(1, SqlSlop.Record.decode(p)), payload);
+        let first = Option.map(p -> Vector.get(1, SqlSlop.Record.decode(p)), SqlSlop.BTree.tableSeek(409, 1i64));
+        (name, reads, first, SqlSlop.BTree.tableSeek(409, 3504i64), SqlSlop.BTree.tableSeek(409, 0i64))
+    } with Pager.runWithFileRead(chinookPath())
+      with Fail.toResult;
+    match result {
+        case Err(e) => Assert.fail(SqlError.message(e))
+        case Ok((name, reads, first, past, before)) =>
+            Assert.assertEq(expected = Some(SqlSlop.Value.Value.Text("Koyaanisqatsi")), name);
+            Assert.assertTrue(reads <= 3);
+            Assert.assertEq(expected = Some(SqlSlop.Value.Value.Text("For Those About To Rock (We Salute You)")), first);
+            Assert.assertEq(expected = (None, None), (past, before))
+    }

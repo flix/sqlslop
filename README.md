@@ -12,7 +12,8 @@ milestones.
 | M0 `Bytes` decoders, fixture generator | done |
 | M1 `Header`, `Pager` effect and handlers, `sqlslop info` | done |
 | M2 `Record`, table b-tree scan (leaf and interior pages), `sqlite_schema`, `tables`/`schema` commands | done |
-| M3 overflow chains, rowid seek, page cache in the CLI | next |
+| M3 overflow chains, rowid seek, page cache in the CLI | done |
+| M4 SQL lexer/parser, schema column binding | next |
 
 ## Usage
 
@@ -62,8 +63,7 @@ CREATE INDEX [IFK_AlbumArtistId] ON [Album] ([ArtistId]);
 
 Exit status is 1 when the database cannot be opened and 2 for bad arguments.
 Only UTF-8 databases are accepted; UTF-16 files are rejected with a clear
-error. Rows whose payload spills into overflow pages are reported as
-unsupported until milestone 3.
+error.
 
 ## Layout
 
@@ -78,7 +78,8 @@ src/SqlSlop/Pager.flix      eff Pager { header(), page(n) }; runWithBytes, runWi
 src/SqlSlop/Value.flix      Value enum: Null | Integer | Real | Text | Blob
 src/SqlSlop/Emit.flix       eff Emit[t] { emit(x) } with collect/count handlers
 src/SqlSlop/Record.flix     record format (serial types) -> Vector[Value]
-src/SqlSlop/BTree.flix      page headers, cells, tableScan(root) emitting (rowid, payload)
+src/SqlSlop/BTree.flix      page headers, cells, overflow chains, tableScan(root) emitting
+                            (rowid, payload), tableSeek(root, rowid) by binary search
 src/SqlSlop/Schema.flix     sqlite_schema entries: kind, name, tbl_name, rootpage, sql
 src/SqlSlop/Cli.flix        command line
 src/Main.flix               entry point
@@ -114,8 +115,9 @@ Three kinds of tests:
   Flix code must reproduce, plus IEEE 754 and varint vectors. The `tiny`
   fixture's five rows cover every storage class; `overflow` has a row that
   needs overflow pages; `freelist` has a dropped table.
-- Files under `test/fixtures/` read through `FileRead`
-  (`pagesize64k.db` for 65536-byte pages).
+- Files under `test/fixtures/` read through `FileRead`: `pagesize64k.db`
+  for 65536-byte pages and `large.db` with 10 000 rows across interior
+  pages and a 100 kB blob in an overflow chain.
 - The unmodified Chinook database (`test/fixtures/Chinook_Sqlite.sqlite`,
   MIT, from `lerocha/chinook-database` v1.4.5), a file written by SQLite
   itself with freelist pages, autoindexes and table-level constraints.
