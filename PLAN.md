@@ -5,6 +5,14 @@ against it, in pure Flix (0.79.0). Writes, journals/WAL, and schema changes are
 out of scope for now. Java interop is avoided; the only identified temptation
 (IEEE 754 double decoding) is solved in pure Flix.
 
+## 0. Status (2026-10-21)
+
+All eight milestones are implemented and committed; `java -jar flix.jar check`
+and `test` are green with 146 tests, of which 110 are golden queries against
+the Chinook file that match Python's `sqlite3` bit for bit. The suite runs in
+about 45 s. Section 3 marks each milestone; section 7 lists where the
+implementation departed from this plan and what was learned.
+
 ## 1. Guiding constraints (verified against api.flix.dev, 0.79.0)
 
 | Need | Library fact | Consequence |
@@ -177,15 +185,15 @@ checkpoint against the real reference database described in §3.1; the
 
 | # | Deliverable | Proof |
 |---|---|---|
-| M0 | Project layout, `Bytes` module, fixture generator `tools/mkfixtures.py` (Python's built-in `sqlite3`), hex-embedded fixtures. | Unit tests: varints, big-endian ints, IEEE doubles incl. subnormals/Inf/NaN. |
-| M1 | `Header`, `Pager` + handlers, `sqlslop info <db>`. | Header fields match `PRAGMA` values from the generator. Chinook: page size 1024, page count 1042, UTF-8, freelist count 199. |
-| M2 | `Record`, `BTree` table-leaf scan, `sqlite_schema` listing, `.tables`/`.schema`. | Single-page fixture dumps the expected rows. Chinook: `.tables` lists the 11 tables; `sqlite_schema` has 22 rows (11 tables, 10 named `IFK_*` indexes, 1 `sqlite_autoindex_PlaylistTrack_1` with NULL `sql`). |
-| M3 | Interior pages, overflow chains, rowid seek, page cache middleware. | Multi-page fixture with ≥10k rows and a 100 kB blob round-trips. Chinook: full scans return the row counts in §3.1 (e.g. `PlaylistTrack` 8715, `Track` 3503); `Track` rowid 3503 seeks in ≤ 3 page reads. |
-| M4 | SQL lexer/parser for `SELECT` and `CREATE TABLE/INDEX`; schema column binding. | Parser tests; every fixture's `CREATE` statements parse. Chinook: all 22 `CREATE` statements parse, and `TrackId`, `AlbumId`, … are recognised as rowid aliases through their table-level `CONSTRAINT … PRIMARY KEY` clauses. |
-| M5 | `Eval` + `Exec`: scan, `WHERE`, projection, aliases, `ORDER BY`, `LIMIT/OFFSET`, scalar functions. | Golden tests vs Python `sqlite3` output, including the Chinook single-table queries in `tools/golden_queries.txt` (reals such as `UnitPrice`, NULL `Composer`, non-ASCII artist names). |
-| M6 | `GROUP BY`/`HAVING`, aggregates, `DISTINCT`, inner/left nested-loop joins, `CASE`, `IN`, `BETWEEN`, `CAST`. | Extended golden suite. Chinook: the classic report queries (tracks per genre, invoice totals per customer, `Artist ⋈ Album ⋈ Track` with `LEFT JOIN`, `sum(Total)` per country) match Python exactly. |
-| M7 | Index b-trees: `IndexSeek` for equality and ranges on indexed columns; planner picks them. | Same results as M6 with fewer pages touched (assert via a counting `Pager` middleware). Chinook: `WHERE AlbumId = 1` on `Track` uses `IFK_TrackAlbumId`; `WHERE PlaylistId = 18` on `PlaylistTrack` uses the autoindex; distinct page reads drop by an order of magnitude versus the scan on `Track` (a selective playlist on the 50-page `PlaylistTrack` gains about 3× once the schema's own 8 pages are counted; `PlaylistId = 1` matches 38% of the table and no index can beat a scan there). |
-| M8 | CLI polish: REPL, output formats, error messages with positions; README. | `sqlslop test/fixtures/Chinook_Sqlite.sqlite` REPL session in the README; the whole golden suite runs in CI in under a minute on the 1 MB file. |
+| M0 ✅ | Project layout, `Bytes` module, fixture generator `tools/mkfixtures.py` (Python's built-in `sqlite3`), hex-embedded fixtures. | Unit tests: varints, big-endian ints, IEEE doubles incl. subnormals/Inf/NaN. |
+| M1 ✅ | `Header`, `Pager` + handlers, `sqlslop info <db>`. | Header fields match `PRAGMA` values from the generator. Chinook: page size 1024, page count 1042, UTF-8, freelist count 199. |
+| M2 ✅ | `Record`, `BTree` table-leaf scan, `sqlite_schema` listing, `.tables`/`.schema`. | Single-page fixture dumps the expected rows. Chinook: `.tables` lists the 11 tables; `sqlite_schema` has 22 rows (11 tables, 10 named `IFK_*` indexes, 1 `sqlite_autoindex_PlaylistTrack_1` with NULL `sql`). |
+| M3 ✅ | Interior pages, overflow chains, rowid seek, page cache middleware. | Multi-page fixture with ≥10k rows and a 100 kB blob round-trips. Chinook: full scans return the row counts in §3.1 (e.g. `PlaylistTrack` 8715, `Track` 3503); `Track` rowid 3503 seeks in ≤ 3 page reads. |
+| M4 ✅ | SQL lexer/parser for `SELECT` and `CREATE TABLE/INDEX`; schema column binding. | Parser tests; every fixture's `CREATE` statements parse. Chinook: all 22 `CREATE` statements parse, and `TrackId`, `AlbumId`, … are recognised as rowid aliases through their table-level `CONSTRAINT … PRIMARY KEY` clauses. |
+| M5 ✅ | `Eval` + `Exec`: scan, `WHERE`, projection, aliases, `ORDER BY`, `LIMIT/OFFSET`, scalar functions. | Golden tests vs Python `sqlite3` output, including the Chinook single-table queries in `tools/golden_queries.txt` (reals such as `UnitPrice`, NULL `Composer`, non-ASCII artist names). |
+| M6 ✅ | `GROUP BY`/`HAVING`, aggregates, `DISTINCT`, inner/left nested-loop joins, `CASE`, `IN`, `BETWEEN`, `CAST`. | Extended golden suite. Chinook: the classic report queries (tracks per genre, invoice totals per customer, `Artist ⋈ Album ⋈ Track` with `LEFT JOIN`, `sum(Total)` per country) match Python exactly. |
+| M7 ✅ | Index b-trees: `IndexSeek` for equality and ranges on indexed columns; planner picks them. | Same results as M6 with fewer pages touched (assert via a counting `Pager` middleware). Chinook: `WHERE AlbumId = 1` on `Track` uses `IFK_TrackAlbumId`; `WHERE PlaylistId = 18` on `PlaylistTrack` uses the autoindex; distinct page reads drop by an order of magnitude versus the scan on `Track` (a selective playlist on the 50-page `PlaylistTrack` gains about 3× once the schema's own 8 pages are counted; `PlaylistId = 1` matches 38% of the table and no index can beat a scan there). |
+| M8 ✅ | CLI polish: REPL, output formats, error messages with positions; README. | `sqlslop test/fixtures/Chinook_Sqlite.sqlite` REPL session in the README; the whole golden suite runs in CI in under a minute on the 1 MB file (about 45 s including compilation of the tests). |
 
 ### 3.1 Reference database: Chinook (≈1 MB, real SQLite file)
 
@@ -274,3 +282,63 @@ tables, `ATTACH`, date/time functions.
   we did not plan for, and so catches that class of error. If a second
   real file is wanted later, the 2.1 MB Sakila SQLite port is the next
   candidate.
+
+## 7. How the implementation departed from the plan
+
+Decisions made while building, recorded so the plan and the code agree.
+
+- **Errors through `Fail` everywhere, including the pager.** §2.2 had
+  `runWithBytes` return a plain value and `runWithFileRead` a `Result`. Both
+  handlers instead raise `Fail` (a bad header, a page out of range, an I/O
+  error) and `Fail.toResult` sits at the API boundary, so the whole stack
+  runs as `run { … } with Pager.withCache with Pager.runWithFileRead(path)
+  with Fail.toResult`. The `Pager` effect has two operations, `header()` and
+  `page(n)`; `pageSize`/`pageCount` are plain functions over the header.
+- **Interior pages landed in M2, not M3.** Chinook's schema b-tree root is
+  already an interior page with 1 KB pages, so `.tables` needed the DFS
+  early. M3's row-count checkpoint was met at the same time.
+- **Chinook facts corrected.** `sqlite_schema` has 22 rows (11 tables, 10
+  `IFK_*` indexes, 1 autoindex), not 23. `PlaylistId = 1` on `PlaylistTrack`
+  matches 38% of a 50-page table, so no index can beat a scan there; the M7
+  proof uses a selective playlist with a 3× bound and keeps the 10× bound
+  on `Track`.
+- **A fourth effect, `Cursor`, holds the parser position** (peek, advance,
+  last end offset, source slice), so the recursive-descent functions take
+  no state. Result columns keep their source text, which is what SQLite
+  uses as the column name (`COUNT(*)`, `SubStr( name , 1, 2)`).
+- **Planner access paths are one enum, `Access`** (`Full`, `Rowid`,
+  `IndexRange`), used both for base tables and for the right side of a
+  nested-loop join, so a join condition on an indexed column seeks per left
+  row. `WHERE` conjuncts are pushed to the earliest table that can evaluate
+  them (never into a `LEFT JOIN`'s `ON`). An `explain` command renders the
+  choice.
+- **Aggregates follow SQLite's observable rules**, verified against Python
+  before coding: bare columns come from a group's first row unless exactly
+  one `min`/`max` is present, groups emerge in key order, `sum()` of
+  integers errors on overflow, `total()` of nothing is `0.0`.
+- **Two file-format details not in the plan:** SQLite stores an integral
+  REAL (`4.0`) as an integer in the record and converts it back on read for
+  REAL-affinity columns; and Flix's `==`/`Order` on `Float64` distinguish
+  `-0.0` from `0.0`, which SQLite does not, so comparisons use IEEE
+  operators and `-0.0` renders as `0.0`.
+- **Only BINARY-collated, non-partial, ascending indexes are used for
+  seeks.** Collations are parsed and recorded on columns and index columns;
+  anything else falls back to a scan. Automatic indexes derive their
+  columns from the declared `PRIMARY KEY`.
+- **Fixtures guard against my own arithmetic.** Varint and IEEE 754 test
+  vectors are emitted by `tools/mkfixtures.py` from SQLite's documented
+  algorithms, after hand-written 9-byte varint expectations turned out
+  wrong while the decoder was right. The same pattern repeated throughout:
+  when a test disagreed with the engine, Python's `sqlite3` settled it.
+- **Flix keywords met along the way:** `run`, `select`, `query`, `from`,
+  `alias`, `as`, `where` cannot name functions, locals or record fields;
+  `match` guards must be pure; local `def`s are not generalised, so a
+  `Void`-returning helper must be module-level.
+
+## 8. Follow-ups
+
+In rough order of value: subqueries in `FROM` and `IN`; a warning when a
+`-wal` file sits next to the database; `WITHOUT ROWID` tables (index-only
+b-trees are already readable); a `LIKE 'prefix%'` range on indexed text
+columns; `GLOB`; date/time functions; UTF-16 text (needs a decoder, since
+the standard library only reads UTF-8).
