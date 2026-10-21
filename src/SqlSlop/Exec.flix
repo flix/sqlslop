@@ -545,12 +545,14 @@ pub mod SqlSlop.Exec {
             if (Vector.length(env) >= base + w) f(Vector.slice(start = base, end = base + w, env))
             else Fail.fail(SqlError.Runtime("recursive table referenced outside its step"))
         case (Relation.Recursive(init, step, distinct, _, base, limit), _) => execRecursive(init, step, distinct, base, limit, env, f)
-        case (Relation.Base(t), Access.Full) => BTree.forEachRow(t#rootPage, r -> f(toRow(t, fst(r), snd(r))))
+        case (Relation.Base(t), Access.Full) =>
+            if (t#withoutRowid) BTree.forEachIndexEntry(t#rootPage, None, None, (entry, key) -> compareEntry(Vector#{}, entry, key), entry -> f(keyedRow(t, entry)))
+            else BTree.forEachRow(t#rootPage, r -> f(toRow(t, fst(r), snd(r))))
         case (Relation.Base(t), Access.Rowid(key)) => match seekRow(t, eval(key, outer, env)) {
             case Some(row) => f(row)
             case None      => ()
         }
-        case (Relation.Base(t), Access.IndexRange(ix, eqs, lo, hi)) =>
+        case (Relation.Base(t), Access.IndexRange(ix, eqs, lo, hi, covering)) =>
             let affinities = Vector.toList(Vector.map(c -> Option.map(i -> (Vector.get(i, t#columns))#affinity, Schema.columnIndex(fst(c), t)) |> Option.getWithDefault(Affinity.BlobAffinity), ix#columns));
             let keyed = (i, e) -> Eval.applyAffinity(Option.getWithDefault(Affinity.BlobAffinity, List.nth(i, affinities)), eval(e, outer, env));
             let eqValues = List.mapWithIndex(keyed, eqs);
@@ -563,7 +565,16 @@ pub mod SqlSlop.Exec {
                 let upper = match bound(hi) { case Some(x) => Some(x) case None => if (n == 0) None else Some((eqValues, true)) };
                 let colls = Vector.map(c -> Option.flatMap(Eval.collationFromName, c) |> Option.getWithDefault(Collation.Binary), ix#collations);
                 BTree.forEachIndexEntry(ix#rootPage, lower, upper, (entry, key) -> compareEntry(colls, entry, key), entry -> {
-                    match Vector.last(entry) {
+                    if (ix#isTable) f(keyedRow(t, entry))
+                    else if (covering) f(coveringRow(t, ix, entry))
+                    else if (t#withoutRowid) {
+                        // seek the table b-tree by the primary key the entry carries
+                        let m = Vector.length(ix#columns);
+                        let pk = Vector.toList(Vector.slice(start = m, end = m + ix#keyWidth, entry));
+                        let pkColls = Vector.map(c -> Option.flatMap(Eval.collationFromName, c) |> Option.getWithDefault(Collation.Binary), Schema.primaryKeyCollations(t));
+                        BTree.forEachIndexEntry(t#rootPage, Some((pk, true)), Some((pk, true)), (e2, k2) -> compareEntry(pkColls, e2, k2), e2 -> f(keyedRow(t, e2)))
+                    }
+                    else match Vector.last(entry) {
                         case Some(Value.Integer(rowid)) => match BTree.tableSeek(t#rootPage, rowid) {
                             case Some(payload) => f(toRow(t, rowid, payload))
                             case None => ()
@@ -643,6 +654,58 @@ pub mod SqlSlop.Exec {
     def seekRow(t: Table, key: Value): Option[Row] \ {Pager, Fail} = match Eval.applyNumericAffinity(key) {
         case Value.Integer(rowid) => Option.map(payload -> toRow(t, rowid, payload), BTree.tableSeek(t#rootPage, rowid))
         case _ => None
+    }
+
+    ///
+    /// A row of a WITHOUT ROWID table from its b-tree record, whose values
+    /// are the primary-key columns first and the others in declaration
+    /// order; the rowid slot stays NULL.
+    ///
+    def keyedRow(t: Table, entry: Vector[Value]): Row =
+        let n = Vector.length(t#columns);
+        let pkSlots = List.filterMap(c -> Schema.columnIndex(c, t), t#primaryKey);
+        let others = List.filter(i -> not List.memberOf(i, pkSlots), List.range(0, n));
+        let order = List.toVector(List.append(pkSlots, others));
+        let at = i -> if (i < Vector.length(entry)) Vector.get(i, entry) else Value.Null;
+        region rc {
+            let out = Array.init(rc, _ -> Value.Null, n + 1);
+            Vector.forEach(pos -> Array.put(realFix(t, Vector.get(pos, order), at(pos)), Vector.get(pos, order), out), Vector.range(0, Vector.length(order)));
+            Array.toVector(out)
+        }
+
+    ///
+    /// A row built from a covering index entry: indexed columns in their
+    /// slots, the rowid (or primary key) the entry carries, NULL elsewhere.
+    ///
+    def coveringRow(t: Table, ix: Schema.Index, entry: Vector[Value]): Row =
+        let n = Vector.length(t#columns);
+        let m = Vector.length(ix#columns);
+        let at = i -> if (i < Vector.length(entry)) Vector.get(i, entry) else Value.Null;
+        region rc {
+            let out = Array.init(rc, _ -> Value.Null, n + 1);
+            Vector.forEach(i -> match Schema.columnIndex(fst(Vector.get(i, ix#columns)), t) {
+                case Some(slot) => Array.put(realFix(t, slot, at(i)), slot, out)
+                case None => ()
+            }, Vector.range(0, m));
+            if (t#withoutRowid)
+                List.forEach(pr -> match Schema.columnIndex(snd(pr), t) {
+                    case Some(slot) => Array.put(realFix(t, slot, at(m + fst(pr))), slot, out)
+                    case None => ()
+                }, List.zipWithIndex(t#primaryKey))
+            else {
+                let rowid = at(m);
+                Array.put(rowid, n, out);
+                Option.forEach(i -> Array.put(rowid, i, out), t#rowidAlias)
+            };
+            Array.toVector(out)
+        }
+
+    ///
+    /// REAL-affinity columns store integral reals as integers; convert back.
+    ///
+    def realFix(t: Table, slot: Int32, v: Value): Value = match (v, (Vector.get(slot, t#columns))#affinity) {
+        case (Value.Integer(i), Affinity.RealAffinity) => Value.Real(Int64.toFloat64(i))
+        case _ => v
     }
 
     ///

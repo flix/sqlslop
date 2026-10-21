@@ -45,7 +45,9 @@ pub mod SqlSlop.Schema {
         // Index of the column that aliases the rowid (INTEGER PRIMARY KEY), if any.
         rowidAlias = Option[Int32],
         // Declared PRIMARY KEY columns (empty when the key is the rowid alias).
-        primaryKey = List[String]
+        primaryKey = List[String],
+        // WITHOUT ROWID: rows live in an index b-tree keyed by the primary key
+        withoutRowid = Bool
     }
 
     ///
@@ -62,7 +64,11 @@ pub mod SqlSlop.Schema {
         // true when every column is ordered by the BINARY collation
         binary = Bool,
         // the collating sequence name of each column (index clause, else the column's), upper case; None = BINARY
-        collations = Vector[Option[String]]
+        collations = Vector[Option[String]],
+        // values after the indexed columns in each entry: 1 (the rowid) or the primary key's width
+        keyWidth = Int32,
+        // true for the implicit index that is a WITHOUT ROWID table itself (entries hold every column, key first)
+        isTable = Bool
     }
 
     pub type alias Entry = {
@@ -113,19 +119,17 @@ pub mod SqlSlop.Schema {
             case None => Fail.corrupt("table ${e#name} has no CREATE statement")
             case Some(sql) => match Parser.parseStatement(sql) {
                 case Stmt.CreateTable(ct) =>
-                    if (ct#withoutRowid) Fail.unsupported("table ${e#name} is WITHOUT ROWID")
-                    else {
-                        let columns = List.map(c -> {
-                            name = c#name, declaredType = c#declaredType, affinity = affinityOf(c#declaredType),
-                            notNull = c#notNull, collation = c#collation
-                        }, ct#columns) |> List.toVector;
-                        let aliasCol = rowidAlias(ct);
-                        let primaryKey =
-                            if (not Option.isEmpty(aliasCol)) Nil
-                            else if (not List.isEmpty(ct#tablePrimaryKey)) ct#tablePrimaryKey
-                            else List.filterMap(c -> if (c#primaryKey) Some(c#name) else None, ct#columns);
-                        { name = ct#name, rootPage = e#rootPage, columns = columns, rowidAlias = aliasCol, primaryKey = primaryKey }
-                    }
+                    let columns = List.map(c -> {
+                        name = c#name, declaredType = c#declaredType, affinity = affinityOf(c#declaredType),
+                        notNull = c#notNull, collation = c#collation
+                    }, ct#columns) |> List.toVector;
+                    let aliasCol = if (ct#withoutRowid) None else rowidAlias(ct);
+                    let primaryKey =
+                        if (not Option.isEmpty(aliasCol)) Nil
+                        else if (not List.isEmpty(ct#tablePrimaryKey)) ct#tablePrimaryKey
+                        else List.filterMap(c -> if (c#primaryKey) Some(c#name) else None, ct#columns);
+                    if (ct#withoutRowid and List.isEmpty(primaryKey)) Fail.corrupt("WITHOUT ROWID table ${e#name} has no PRIMARY KEY")
+                    else { name = ct#name, rootPage = e#rootPage, columns = columns, rowidAlias = aliasCol, primaryKey = primaryKey, withoutRowid = ct#withoutRowid }
                 case _ => Fail.corrupt("schema entry ${e#name} is not a CREATE TABLE statement")
             }
         }
@@ -167,7 +171,8 @@ pub mod SqlSlop.Schema {
                         else Some({ name = e#name, table = t#name, rootPage = e#rootPage, unique = true,
                                     columns = List.map(c -> (c, true), t#primaryKey) |> List.toVector, partial = false,
                                     binary = List.forAll(c -> isBinary(columnCollation(c, t)), t#primaryKey),
-                                    collations = List.map(c -> normalCollation(columnCollation(c, t)), t#primaryKey) |> List.toVector })
+                                    collations = List.map(c -> normalCollation(columnCollation(c, t)), t#primaryKey) |> List.toVector,
+                                    keyWidth = 1, isTable = false })
                 }
             case Some(sql) => match Parser.parseStatement(sql) {
                 case Stmt.CreateIndex(ci) =>
@@ -203,8 +208,10 @@ pub mod SqlSlop.Schema {
                         };
                         normalCollation(match co { case Some(x) => Some(x) case None => colCo })
                     }, ci#columns) |> List.toVector;
+                    let keyWidth = match table { case Some(t) if t#withoutRowid => List.length(t#primaryKey) case _ => 1 };
                     Some({ name = ci#name, table = ci#table, rootPage = e#rootPage, unique = ci#unique,
-                           columns = columns, partial = not Option.isEmpty(ci#partial), binary = binary, collations = collations })
+                           columns = columns, partial = not Option.isEmpty(ci#partial), binary = binary, collations = collations,
+                           keyWidth = keyWidth, isTable = false })
                 case _ => Fail.corrupt("schema entry ${e#name} is not a CREATE INDEX statement")
             }
         }
@@ -216,11 +223,30 @@ pub mod SqlSlop.Schema {
     ///
     pub def usableIndexes(name: String, entries: List[Entry]): List[Index] \ Fail =
         let lower = String.toLowerCase(name);
-        indexes(entries)
+        let declared = indexes(entries)
             |> List.filter(e -> String.toLowerCase(e#tblName) == lower)
-            |> List.filterMap(e -> indexInfo(e, entries))
+            |> List.filterMap(e -> indexInfo(e, entries));
+        // a WITHOUT ROWID table is its own primary-key index
+        let implicit = match findTable(name, entries) {
+            case Some(e) if e#kind == "table" =>
+                let t = tableInfo(e);
+                if (t#withoutRowid) ({ name = "PRIMARY KEY", table = t#name, rootPage = t#rootPage, unique = true,
+                                       columns = List.map(c -> (c, true), t#primaryKey) |> List.toVector, partial = false,
+                                       binary = List.forAll(c -> isBinary(columnCollation(c, t)), t#primaryKey),
+                                       collations = List.map(c -> normalCollation(columnCollation(c, t)), t#primaryKey) |> List.toVector,
+                                       keyWidth = 0, isTable = true }) :: Nil
+                else Nil
+            case _ => Nil
+        };
+        List.append(implicit, declared)
             |> List.filter(i -> not i#partial and Vector.forAll(snd, i#columns)
                 and Vector.forAll(c -> Option.forAll(n -> n == "NOCASE" or n == "RTRIM", c), i#collations))
+
+    ///
+    /// The collating sequence names of a table's primary-key columns.
+    ///
+    pub def primaryKeyCollations(t: Table): Vector[Option[String]] =
+        List.map(c -> normalCollation(columnCollation(c, t)), t#primaryKey) |> List.toVector
 
     ///
     /// Upper-cases a collation name; BINARY (the default) becomes `None`.

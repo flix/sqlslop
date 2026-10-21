@@ -102,6 +102,11 @@ def populate_joins(con):
                     [(1, "AC/DC", "x"), (2, "ac/dc", "y"), (3, "Accept", "z "), (4, "zed", "Z"), (5, None, None)])
     con.execute("CREATE INDEX c_name ON c(name)")
     con.execute("CREATE INDEX c_tag_rtrim ON c(tag COLLATE RTRIM)")
+    con.execute("CREATE TABLE w(k TEXT, n INTEGER, v TEXT, PRIMARY KEY (k, n)) WITHOUT ROWID")
+    con.executemany("INSERT INTO w VALUES (?, ?, ?)",
+                    [("a", 1, "x"), ("a", 2, "y"), ("b", 1, "z"), ("b", 2, "x"), ("c", 5, "q"), ("a", 3, None)])
+    con.execute("CREATE INDEX w_v ON w(v)")
+    con.execute("CREATE INDEX a_name ON a(name)")
     con.execute("CREATE VIEW ab AS SELECT a.name, b.v FROM a JOIN b ON b.a_id = a.id")
     con.execute("CREATE VIEW ab2(n, val) AS SELECT * FROM ab WHERE v > 2")
 

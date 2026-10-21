@@ -6541,5 +6541,326 @@
     8
    ]
   ]
+ },
+ {
+  "sql": "SELECT AlbumId FROM Track WHERE AlbumId = 1",
+  "columns": [
+   "AlbumId"
+  ],
+  "rows": [
+   [
+    1
+   ],
+   [
+    1
+   ],
+   [
+    1
+   ],
+   [
+    1
+   ],
+   [
+    1
+   ],
+   [
+    1
+   ],
+   [
+    1
+   ],
+   [
+    1
+   ],
+   [
+    1
+   ],
+   [
+    1
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n FROM Track WHERE AlbumId = 1",
+  "columns": [
+   "n"
+  ],
+  "rows": [
+   [
+    10
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT AlbumId, COUNT(*) AS n FROM Track WHERE AlbumId BETWEEN 1 AND 5 GROUP BY AlbumId ORDER BY AlbumId",
+  "columns": [
+   "AlbumId",
+   "n"
+  ],
+  "rows": [
+   [
+    1,
+    10
+   ],
+   [
+    2,
+    1
+   ],
+   [
+    3,
+    3
+   ],
+   [
+    4,
+    8
+   ],
+   [
+    5,
+    15
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 1 ORDER BY TrackId LIMIT 5",
+  "columns": [
+   "TrackId"
+  ],
+  "rows": [
+   [
+    1
+   ],
+   [
+    2
+   ],
+   [
+    3
+   ],
+   [
+    4
+   ],
+   [
+    5
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT PlaylistId, TrackId FROM PlaylistTrack WHERE PlaylistId = 18 ORDER BY PlaylistId, TrackId",
+  "columns": [
+   "PlaylistId",
+   "TrackId"
+  ],
+  "rows": [
+   [
+    18,
+    597
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId FROM Track ORDER BY TrackId LIMIT 3",
+  "columns": [
+   "TrackId"
+  ],
+  "rows": [
+   [
+    1
+   ],
+   [
+    2
+   ],
+   [
+    3
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId, AlbumId FROM Track WHERE AlbumId >= 345 ORDER BY AlbumId, TrackId",
+  "columns": [
+   "TrackId",
+   "AlbumId"
+  ],
+  "rows": [
+   [
+    3501,
+    345
+   ],
+   [
+    3502,
+    346
+   ],
+   [
+    3503,
+    347
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE Name LIKE 'ac%' ORDER BY Name",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "AC/DC"
+   ],
+   [
+    "Academy of St. Martin in the Fields & Sir Neville Marriner"
+   ],
+   [
+    "Academy of St. Martin in the Fields Chamber Ensemble & Sir Neville Marriner"
+   ],
+   [
+    "Academy of St. Martin in the Fields, John Birch, Sir Neville Marriner & Sylvia McNair"
+   ],
+   [
+    "Academy of St. Martin in the Fields, Sir Neville Marriner & Thurston Dart"
+   ],
+   [
+    "Academy of St. Martin in the Fields, Sir Neville Marriner & William Bennett"
+   ],
+   [
+    "Accept"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE Name GLOB 'Ac*' ORDER BY Name",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "Academy of St. Martin in the Fields & Sir Neville Marriner"
+   ],
+   [
+    "Academy of St. Martin in the Fields Chamber Ensemble & Sir Neville Marriner"
+   ],
+   [
+    "Academy of St. Martin in the Fields, John Birch, Sir Neville Marriner & Sylvia McNair"
+   ],
+   [
+    "Academy of St. Martin in the Fields, Sir Neville Marriner & Thurston Dart"
+   ],
+   [
+    "Academy of St. Martin in the Fields, Sir Neville Marriner & William Bennett"
+   ],
+   [
+    "Accept"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT AlbumId, ArtistId FROM Album WHERE ArtistId = 90 ORDER BY ArtistId, AlbumId",
+  "columns": [
+   "AlbumId",
+   "ArtistId"
+  ],
+  "rows": [
+   [
+    94,
+    90
+   ],
+   [
+    95,
+    90
+   ],
+   [
+    96,
+    90
+   ],
+   [
+    97,
+    90
+   ],
+   [
+    98,
+    90
+   ],
+   [
+    99,
+    90
+   ],
+   [
+    100,
+    90
+   ],
+   [
+    101,
+    90
+   ],
+   [
+    102,
+    90
+   ],
+   [
+    103,
+    90
+   ],
+   [
+    104,
+    90
+   ],
+   [
+    105,
+    90
+   ],
+   [
+    106,
+    90
+   ],
+   [
+    107,
+    90
+   ],
+   [
+    108,
+    90
+   ],
+   [
+    109,
+    90
+   ],
+   [
+    110,
+    90
+   ],
+   [
+    111,
+    90
+   ],
+   [
+    112,
+    90
+   ],
+   [
+    113,
+    90
+   ],
+   [
+    114,
+    90
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ArtistId, COUNT(*) AS n FROM Album WHERE ArtistId IN (22, 58, 90) GROUP BY ArtistId ORDER BY ArtistId",
+  "columns": [
+   "ArtistId",
+   "n"
+  ],
+  "rows": [
+   [
+    22,
+    14
+   ],
+   [
+    58,
+    11
+   ],
+   [
+    90,
+    21
+   ]
+  ]
  }
 ]

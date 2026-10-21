@@ -24,7 +24,8 @@ milestones.
 | M12 common table expressions and `WITH RECURSIVE` | done |
 | M13 `GLOB`, collations (`NOCASE`/`RTRIM`, index seeks included), `NULLS FIRST/LAST`, `IS DISTINCT FROM`, `printf`, `iif`, date/time functions | done |
 | M14 window functions: ranking, `lag`/`lead`, `first/last/nth_value`, aggregates over `PARTITION BY … ORDER BY …` with `ROWS`/`RANGE` frames, named windows | done |
-| M15 `WITHOUT ROWID` tables, covering indexes, `ORDER BY` through an index | next |
+| M15 `WITHOUT ROWID` tables, covering indexes, `ORDER BY` through an index, `LIKE`/`GLOB` prefix ranges | done |
+| M16 hash joins, `LIMIT` early termination, join reordering, a second golden database | next |
 
 ## Usage
 
@@ -234,10 +235,17 @@ column, and an index with a matching collation serves the seek. `WHERE` conjunct
 table they can be evaluated at. Access paths, chosen per table: `rowid = k`
 is a table b-tree seek; an equality prefix of an index's columns plus an
 optional `<`/`<=`/`>`/`>=`/`BETWEEN` range on the next column is an index
-range walk followed by a rowid seek per hit (automatic `PRIMARY KEY`
-indexes included; only BINARY-collated, non-partial, ascending indexes are
-used); anything else is a scan, and joins without a usable key materialise
-the right table once. `sqlslop explain` shows the choice. Subqueries in
+range walk followed by a rowid seek per hit, or by no seek at all when the
+index holds every column the query reads (`USING COVERING INDEX`); `LIKE
+'prefix%'` on a NOCASE index and `GLOB 'prefix*'` on a BINARY one become
+ranges; an `ORDER BY` that matches the access path's own order (rowid order
+for a scan, index order after the equality prefix, primary-key order for a
+`WITHOUT ROWID` table) needs no sort. `WITHOUT ROWID` tables are read from
+their primary-key b-tree and their secondary indexes carry the key.
+Automatic `PRIMARY KEY` indexes are used; only non-partial, ascending
+indexes with BINARY, NOCASE or RTRIM collations are considered. Anything
+else is a scan, and joins without a usable key materialise the right table
+once. `sqlslop explain` shows the choice. Subqueries in
 expressions may refer to the enclosing queries' columns; uncorrelated ones
 are evaluated once, correlated ones per row, with the inner table reached
 through an index when the correlation allows. The full grammar:

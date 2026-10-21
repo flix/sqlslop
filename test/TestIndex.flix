@@ -77,8 +77,9 @@ def indexBoundedTraversal(): Unit \ {Assert, Fs.FileRead} =
 def indexPlannerChoices(): Unit \ {Assert, Fs.FileRead} =
     let first = s -> Result.map(text -> Option.getWithDefault("", List.head(String.lines(String.trim(text)))), explainChinook(s));
     Assert.assertEq(expected = Ok("SEARCH Track USING INDEX IFK_TrackAlbumId (AlbumId=?)"), first("SELECT * FROM Track WHERE AlbumId = 1"));
-    Assert.assertEq(expected = Ok("SEARCH PlaylistTrack USING INDEX sqlite_autoindex_PlaylistTrack_1 (PlaylistId=?)"), first("SELECT * FROM PlaylistTrack WHERE PlaylistId = 1"));
-    Assert.assertEq(expected = Ok("SEARCH PlaylistTrack USING INDEX sqlite_autoindex_PlaylistTrack_1 (PlaylistId=? AND TrackId>?)"), first("SELECT * FROM PlaylistTrack WHERE PlaylistId = 1 AND TrackId > 3400"));
+    // PlaylistTrack's columns are exactly the autoindex's, so even * is covered
+    Assert.assertEq(expected = Ok("SEARCH PlaylistTrack USING COVERING INDEX sqlite_autoindex_PlaylistTrack_1 (PlaylistId=?)"), first("SELECT * FROM PlaylistTrack WHERE PlaylistId = 1"));
+    Assert.assertEq(expected = Ok("SEARCH PlaylistTrack USING COVERING INDEX sqlite_autoindex_PlaylistTrack_1 (PlaylistId=? AND TrackId>?)"), first("SELECT * FROM PlaylistTrack WHERE PlaylistId = 1 AND TrackId > 3400"));
     Assert.assertEq(expected = Ok("SEARCH Track USING INDEX IFK_TrackAlbumId (AlbumId>? AND AlbumId<?)"), first("SELECT * FROM Track WHERE AlbumId > 300 AND AlbumId < 305"));
     Assert.assertEq(expected = Ok("SEARCH Track USING INDEX IFK_TrackAlbumId (AlbumId>=? AND AlbumId<=?)"), first("SELECT * FROM Track WHERE AlbumId BETWEEN 1 AND 2"));
     Assert.assertEq(expected = Ok("SEARCH Track USING INTEGER PRIMARY KEY (rowid=?)"), first("SELECT * FROM Track WHERE TrackId = 5 AND AlbumId = 1"));

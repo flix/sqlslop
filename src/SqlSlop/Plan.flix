@@ -91,8 +91,9 @@ pub mod SqlSlop.Plan {
         // the single row with this rowid
         case Rowid(BExpr)
         // index, equality values for a prefix of its columns, then optional
-        // lower and upper bounds (value, inclusive) on the next column
-        case IndexRange(Index, List[BExpr], Option[(BExpr, Bool)], Option[(BExpr, Bool)])
+        // lower and upper bounds (value, inclusive) on the next column, and
+        // whether the index covers every column the query reads from the table
+        case IndexRange(Index, List[BExpr], Option[(BExpr, Bool)], Option[(BExpr, Bool)], Bool)
     }
 
     ///
@@ -429,7 +430,22 @@ pub mod SqlSlop.Plan {
         let resolveWin = e -> resolveWinRefs(e, winBase);
         let projection1 = List.map(resolveWin, projection);
         let orderBy1 = List.map(k -> { let (e, asc, nf) = k; (resolveWin(e), asc, nf) }, orderBy);
-        let sorted = if (List.isEmpty(orderBy1)) windowed else Plan.Sort(windowed, orderBy1);
+        // covering indexes: an index access needs no table row when the query reads only indexed columns
+        let used = region rc2 {
+            let acc = MutSet.empty(rc2);
+            let addAll = e -> slotsOfExpr(e, scope#envWidth, scope#width, true, acc);
+            planSlots(windowed, scope#envWidth, scope#width, acc);
+            List.forEach(addAll, projection1);
+            List.forEach(k -> { let (e, _, _) = k; addAll(e) }, orderBy1);
+            Option.forEach(addAll, limit);
+            Option.forEach(addAll, offset);
+            MutSet.toSet(acc)
+        };
+        let allScopes = scope#tables;
+        let windowed1 = markCovering(windowed, allScopes, used);
+        // ORDER BY satisfied by the access path's own order needs no sort
+        let keysSorted = List.isEmpty(joinScopes) and not aggMode and not winMode and orderedBy(windowed1, Option.toList(firstTable), orderBy1);
+        let sorted = if (List.isEmpty(orderBy1) or keysSorted) windowed1 else Plan.Sort(windowed1, orderBy1);
         let projected = Plan.Project(sorted, projection1);
         let distinct = if (s#distinct) Plan.Distinct(projected) else projected;
         let limited = if (Option.isEmpty(limit) and Option.isEmpty(offset)) distinct else Plan.Limit(distinct, limit, offset);
@@ -475,7 +491,7 @@ pub mod SqlSlop.Plan {
                         }
                     }, table#columns);
                     { tableName = table#name, asName = t#asName, columns = Vector.map(c -> (c#name, c#affinity), table#columns), collations = collations,
-                      offset = offset, width = n + 1, rowidSlot = Some(offset + Option.getWithDefault(n, table#rowidAlias)),
+                      offset = offset, width = n + 1, rowidSlot = if (table#withoutRowid) None else Some(offset + Option.getWithDefault(n, table#rowidAlias)),
                       indexes = Schema.usableIndexes(table#name, entries), relation = Relation.Base(table), hidden = Nil }
                 }
             }
@@ -512,15 +528,149 @@ pub mod SqlSlop.Plan {
         List.findMap(sc -> if (List.memberOf(lower, sc#hidden)) None else columnSlot(name, sc), scope#tables)
 
     ///
+    /// Collects the slots of this query that an expression reads: `Col`
+    /// slots when `top`, and references from nested subqueries to this
+    /// query's level (environment slots in `[lo, lo + width)`).
+    ///
+    def slotsOfExpr(e: BExpr, lo: Int32, width: Int32, top: Bool, acc: MutSet[Int32, r]): Unit \ r =
+        let go = x -> slotsOfExpr(x, lo, width, top, acc);
+        let sub = p -> planSlotsNested(p, lo, width, acc);
+        match e {
+            case BExpr.Col(slot, _) => if (top) MutSet.add(slot, acc) else ()
+            case BExpr.Env(slot, _) => if (slot >= lo and slot < lo + width) MutSet.add(slot - lo, acc) else ()
+            case BExpr.InSub(_, a, p, _, _) => { go(a); sub(p) }
+            case BExpr.ExistsSub(_, p, _) => sub(p)
+            case BExpr.ScalarSub(p, _) => sub(p)
+            case _ => { let _ = mapExprChildren(e, x -> { go(x); x }); () }
+        }
+
+    ///
+    /// Slots of this query read by a nested plan (only through Env references).
+    ///
+    def planSlotsNested(p: Plan, lo: Int32, width: Int32, acc: MutSet[Int32, r]): Unit \ r =
+        let _ = mapExprs(p, e -> { slotsOfExpr(e, lo, width, false, acc); e });
+        ()
+
+    ///
+    /// Slots read by the expressions of this query's own plan nodes.
+    ///
+    def planSlots(p: Plan, lo: Int32, width: Int32, acc: MutSet[Int32, r]): Unit \ r =
+        let ex = e -> slotsOfExpr(e, lo, width, true, acc);
+        let access = a -> match a {
+            case Access.Rowid(e) => ex(e)
+            case Access.IndexRange(_, eqs, l, h, _) => { List.forEach(ex, eqs); Option.forEach(b -> ex(fst(b)), l); Option.forEach(b -> ex(fst(b)), h) }
+            case Access.Full => ()
+        };
+        let rel = r -> match r {
+            case Relation.Derived(sub, _) => planSlotsNested(sub, lo, width, acc)
+            case Relation.Recursive(i, st, _, _, _, _) => { planSlotsNested(i, lo, width, acc); planSlotsNested(st, lo, width, acc) }
+            case _ => ()
+        };
+        match p {
+            case Plan.Single => ()
+            case Plan.Scan(r, a) => { rel(r); access(a) }
+            case Plan.Filter(c, e) => { planSlots(c, lo, width, acc); ex(e) }
+            case Plan.NestedLoop(c, r, _, on, a) => { planSlots(c, lo, width, acc); rel(r); Option.forEach(ex, on); access(a) }
+            case Plan.RightLoop(c, _, r, _, on) => { planSlots(c, lo, width, acc); rel(r); Option.forEach(ex, on) }
+            case Plan.Compound(a, _, b) => { planSlots(a, lo, width, acc); planSlots(b, lo, width, acc) }
+            case Plan.Aggregate(c, _, keys, specs) => {
+                planSlots(c, lo, width, acc);
+                List.forEach(ex, keys);
+                List.forEach(sp -> { Option.forEach(ex, sp#arg); Option.forEach(ex, sp#separator) }, specs)
+            }
+            case Plan.Sort(c, keys) => { planSlots(c, lo, width, acc); List.forEach(k -> { let (e, _, _) = k; ex(e) }, keys) }
+            case Plan.Window(c, _, specs) => {
+                planSlots(c, lo, width, acc);
+                List.forEach(sp -> { List.forEach(ex, sp#args); List.forEach(ex, sp#partitionBy); List.forEach(k -> { let (e, _, _) = k; ex(e) }, sp#orderBy) }, specs)
+            }
+            case Plan.Project(c, es) => { planSlots(c, lo, width, acc); List.forEach(ex, es) }
+            case Plan.Distinct(c) => planSlots(c, lo, width, acc)
+            case Plan.Limit(c, l, o) => { planSlots(c, lo, width, acc); Option.forEach(ex, l); Option.forEach(ex, o) }
+        }
+
+    ///
+    /// Marks index accesses as covering when every slot of their table in
+    /// `used` is an indexed column (or the key the entry carries). The FROM
+    /// plan is left-deep: the innermost Scan is the first scope and each
+    /// NestedLoop/RightLoop the next.
+    ///
+    def markCovering(p: Plan, scopes: List[TableScope], used: Set[Int32]): Plan =
+        let covers = (sc, ix) -> {
+            let indexed = Vector.toList(Vector.map(c -> Option.map(fst, columnSlot(fst(c), sc)), ix#columns)) |> List.filterMap(x -> x);
+            let keySlots = match sc#relation {
+                case Relation.Base(t) =>
+                    if (t#withoutRowid) List.filterMap(c -> Option.map(fst, columnSlot(c, sc)), t#primaryKey)
+                    else Option.toList(sc#rowidSlot) `List.append` Option.toList(Option.map(i -> sc#offset + i, t#rowidAlias))
+                case _ => Nil
+            };
+            let available = List.append(indexed, keySlots);
+            Set.forAll(slot -> slot < sc#offset or slot >= sc#offset + sc#width or List.memberOf(slot, available), used)
+        };
+        let mark = (sc, a) -> match a {
+            case Access.IndexRange(ix, eqs, lo, hi, _) => Access.IndexRange(ix, eqs, lo, hi, ix#isTable or covers(sc, ix))
+            case other => other
+        };
+        match (p, List.reverse(scopes)) {
+            case (Plan.Scan(r, a), sc :: _) => Plan.Scan(r, mark(sc, a))
+            case (Plan.Filter(c, e), _) => Plan.Filter(markCovering(c, scopes, used), e)
+            case (Plan.NestedLoop(c, r, k, on, a), sc :: rest) => Plan.NestedLoop(markCovering(c, List.reverse(rest), used), r, k, on, mark(sc, a))
+            case (Plan.RightLoop(c, w, r, full, on), _ :: rest) => Plan.RightLoop(markCovering(c, List.reverse(rest), used), w, r, full, on)
+            case (Plan.Aggregate(c, w, keys, specs), _) => Plan.Aggregate(markCovering(c, scopes, used), w, keys, specs)
+            case (Plan.Window(c, w, specs), _) => Plan.Window(markCovering(c, scopes, used), w, specs)
+            case _ => p
+        }
+
+    ///
+    /// Whether rows of a single-table plan already come out in the order of
+    /// `keys`: a rowid-table scan or rowid lookup orders by rowid, an index
+    /// access by the index columns after its equality prefix, a WITHOUT
+    /// ROWID scan by the primary key. Keys must be ascending with NULLS
+    /// FIRST, on plain columns with the index's collation.
+    ///
+    def orderedBy(p: Plan, scopes: List[TableScope], keys: List[(BExpr, Bool, Bool)]): Bool = match (p, scopes) {
+        case (Plan.Filter(c, _), _) => orderedBy(c, scopes, keys)
+        case (Plan.Scan(Relation.Base(t), a), sc :: Nil) =>
+            let order: List[(Int32, Collation)] = match a {
+                case Access.Full =>
+                    if (t#withoutRowid) List.zip(List.filterMap(c -> Option.map(fst, columnSlot(c, sc)), t#primaryKey), Vector.toList(Vector.map(c -> Option.flatMap(Eval.collationFromName, c) |> Option.getWithDefault(Collation.Binary), Schema.primaryKeyCollations(t))))
+                    else Option.toList(Option.map(slot -> (slot, Collation.Binary), sc#rowidSlot))
+                case Access.Rowid(_) => Option.toList(Option.map(slot -> (slot, Collation.Binary), sc#rowidSlot))
+                case Access.IndexRange(ix, eqs, _, _, _) =>
+                    let cols = Vector.toList(Vector.mapWithIndex((i, c) -> (columnSlot(fst(c), sc), Option.flatMap(Eval.collationFromName, if (i < Vector.length(ix#collations)) Vector.get(i, ix#collations) else None) |> Option.getWithDefault(Collation.Binary)), ix#columns));
+                    // entries continue with the rowid (or the primary key) after the indexed columns
+                    let keyOrder =
+                        if (ix#isTable) Nil
+                        else if (t#withoutRowid) List.zip(List.filterMap(c -> Option.map(fst, columnSlot(c, sc)), t#primaryKey), Vector.toList(Vector.map(c -> Option.flatMap(Eval.collationFromName, c) |> Option.getWithDefault(Collation.Binary), Schema.primaryKeyCollations(t))))
+                        else Option.toList(Option.map(slot -> (slot, Collation.Binary), sc#rowidSlot));
+                    List.append(List.drop(List.length(eqs), cols) |> List.filterMap(c -> Option.map(sl -> (fst(sl), snd(c)), fst(c))), keyOrder)
+            };
+            let keyCols = List.map(k -> { let (e, asc, nf) = k; if (asc and nf) Option.map(slot -> (slot, collationFor(e)), colSlotOf(e)) else None }, keys);
+            if (List.exists(Option.isEmpty, keyCols)) false
+            else {
+                let wanted = List.filterMap(x -> x, keyCols);
+                List.length(wanted) <= List.length(order) and List.forAll(pr -> fst(pr) == snd(pr), List.zip(wanted, List.take(List.length(wanted), order)))
+            }
+        case _ => false
+    }
+
+    def collationFor(e: BExpr): Collation = match collationOf(e) {
+        case Some((co, _)) => co
+        case None          => Collation.Binary
+    }
+
+    ///
     /// Picks the access path for a table given the conjuncts that can be
     /// evaluated once its row is available: a rowid equality first, then the
     /// index with the longest equality prefix (plus a range on the next
     /// column), else a full scan. Expressions used as keys may only read
     /// slots of tables to the left.
     ///
-    def chooseAccess(sc: TableScope, conjs: List[BExpr]): Access = match sc#rowidSlot {
-        case None => Access.Full
-        case Some(rowidSlot) => match List.findMap(c -> rowidEquality(c, rowidSlot, sc#offset), conjs) {
+    def chooseAccess(sc: TableScope, conjs: List[BExpr]): Access =
+        let byRowid = match sc#rowidSlot {
+            case Some(rowidSlot) => List.findMap(c -> rowidEquality(c, rowidSlot, sc#offset), conjs)
+            case None => None
+        };
+        match byRowid {
             case Some(key) => Access.Rowid(key)
             case None =>
                 let candidates = List.filterMap(ix -> indexAccess(sc, ix, conjs), sc#indexes);
@@ -529,7 +679,6 @@ pub mod SqlSlop.Plan {
                     case Nil => Access.Full
                 }
         }
-    }
 
     ///
     /// The access path through `ix`, with its score (equality columns, range), if usable.
@@ -561,7 +710,7 @@ pub mod SqlSlop.Plan {
             };
             let hasRange = not Option.isEmpty(lower) or not Option.isEmpty(upper);
             if (List.isEmpty(eqs) and not hasRange) None
-            else Some((Access.IndexRange(ix, eqs, lower, upper), (List.length(eqs), if (hasRange) 1 else 0)))
+            else Some((Access.IndexRange(ix, eqs, lower, upper, false), (List.length(eqs), if (hasRange) 1 else 0)))
         }
 
     ///
@@ -581,9 +730,30 @@ pub mod SqlSlop.Plan {
                 case BExpr.Binary(BinOp.Gt, e, r) if isCol(r) and outer(e) and comparisonCollation(e, r) == co => (lo, Some((e, false)))
                 case BExpr.Binary(BinOp.Ge, e, r) if isCol(r) and outer(e) and comparisonCollation(e, r) == co => (lo, Some((e, true)))
                 case BExpr.Between(false, l, lb, hb) if isCol(l) and outer(lb) and outer(hb) and comparisonCollation(l, lb) == co => (Some((lb, true)), Some((hb, true)))
+                // LIKE 'prefix%' on a NOCASE index, GLOB 'prefix*' on a BINARY one, for TEXT columns
+                case BExpr.Like(false, l, BExpr.Lit(Value.Text(pat)), None) if isCol(l) and co == Collation.NoCase and exprAffinity(l) == Affinity.TextAffinity =>
+                    match prefixBounds(pat, "%_") { case Some(b) => b case None => acc }
+                case BExpr.Glob(false, l, BExpr.Lit(Value.Text(pat))) if isCol(l) and co == Collation.Binary and exprAffinity(l) == Affinity.TextAffinity =>
+                    match prefixBounds(pat, "*?[") { case Some(b) => b case None => acc }
                 case _ => acc
             }
         }, (None, None), conjs)
+
+    ///
+    /// The range `[prefix, prefix-with-last-char-incremented)` for a pattern
+    /// whose literal prefix (before the first wildcard) is non-empty ASCII.
+    ///
+    def prefixBounds(pat: String, wildcards: String): Option[(Option[(BExpr, Bool)], Option[(BExpr, Bool)])] =
+        let chars = String.toList(pat);
+        let prefix = List.takeWhile(c -> not String.contains(substr = Char.toString(c), wildcards), chars);
+        let n = List.length(prefix);
+        if (n == 0 or n == List.length(chars) or not List.forAll(c -> Char.toBmpCodePoint(c) < 127, prefix)) None
+        else {
+            let lastCp = Char.toBmpCodePoint(Option.getWithDefault(' ', List.last(prefix)));
+            let lo = List.foldLeft((acc, c) -> acc + Char.toString(c), "", prefix);
+            let hi = String.takeLeft(n - 1, lo) + CodePoint.toString(lastCp + 1);
+            Some((Some((BExpr.Lit(Value.Text(lo)), true)), Some((BExpr.Lit(Value.Text(hi)), false))))
+        }
 
     ///
     /// Renders the plan tree, one operator per line, innermost input first,
@@ -634,13 +804,14 @@ pub mod SqlSlop.Plan {
         case (Relation.Recursive(_, _, _, _, _, _), _) => "SCAN RECURSIVE CTE"
         case (Relation.Base(t), Access.Full) => "SCAN ${t#name}"
         case (Relation.Base(t), Access.Rowid(_)) => "SEARCH ${t#name} USING INTEGER PRIMARY KEY (rowid=?)"
-        case (Relation.Base(t), Access.IndexRange(ix, eqs, lo, hi)) =>
+        case (Relation.Base(t), Access.IndexRange(ix, eqs, lo, hi, covering)) =>
             let names = Vector.toList(Vector.map(fst, ix#columns));
             let eqTerms = List.map(n -> "${n}=?", List.take(List.length(eqs), names));
             let next = Option.getWithDefault("?", List.nth(List.length(eqs), names));
             let loTerm = match lo { case Some((_, inc)) => ("${next}>${if (inc) "=" else ""}?") :: Nil case None => Nil };
             let hiTerm = match hi { case Some((_, inc)) => ("${next}<${if (inc) "=" else ""}?") :: Nil case None => Nil };
-            "SEARCH ${t#name} USING INDEX ${ix#name} (${String.intercalate(" AND ", List.append(eqTerms, List.append(loTerm, hiTerm)))})"
+            let how = if (ix#isTable) "PRIMARY KEY" else if (covering) "COVERING INDEX ${ix#name}" else "INDEX ${ix#name}";
+            "SEARCH ${t#name} USING ${how} (${String.intercalate(" AND ", List.append(eqTerms, List.append(loTerm, hiTerm)))})"
     }
 
     def withFilter(p: Plan, conjs: List[BExpr]): Plan = match conjoin(conjs) {
@@ -776,8 +947,8 @@ pub mod SqlSlop.Plan {
         let acc = a -> match a {
             case Access.Full => Access.Full
             case Access.Rowid(e) => Access.Rowid(f(e))
-            case Access.IndexRange(ix, eqs, lo, hi) =>
-                Access.IndexRange(ix, List.map(f, eqs), Option.map(b -> (f(fst(b)), snd(b)), lo), Option.map(b -> (f(fst(b)), snd(b)), hi))
+            case Access.IndexRange(ix, eqs, lo, hi, cov) =>
+                Access.IndexRange(ix, List.map(f, eqs), Option.map(b -> (f(fst(b)), snd(b)), lo), Option.map(b -> (f(fst(b)), snd(b)), hi), cov)
         };
         match p {
             case Plan.Single => Plan.Single

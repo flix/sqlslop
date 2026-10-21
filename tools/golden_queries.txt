@@ -243,3 +243,15 @@ SELECT TrackId, sum(Milliseconds) OVER (ORDER BY TrackId ROWS BETWEEN 2 PRECEDIN
 SELECT CustomerId, Total, Total - avg(Total) OVER (PARTITION BY CustomerId) AS diff FROM Invoice WHERE CustomerId = 5 ORDER BY InvoiceId
 SELECT Composer, count(*) OVER (PARTITION BY Composer) AS n FROM Track WHERE TrackId <= 10 ORDER BY TrackId
 SELECT x, row_number() OVER (ORDER BY x DESC NULLS LAST) AS rn FROM (SELECT ReportsTo AS x FROM Employee) ORDER BY rn
+# ---- M15: covering indexes, ORDER BY through an index, LIKE/GLOB prefixes
+SELECT AlbumId FROM Track WHERE AlbumId = 1
+SELECT COUNT(*) AS n FROM Track WHERE AlbumId = 1
+SELECT AlbumId, COUNT(*) AS n FROM Track WHERE AlbumId BETWEEN 1 AND 5 GROUP BY AlbumId ORDER BY AlbumId
+SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 1 ORDER BY TrackId LIMIT 5
+SELECT PlaylistId, TrackId FROM PlaylistTrack WHERE PlaylistId = 18 ORDER BY PlaylistId, TrackId
+SELECT TrackId FROM Track ORDER BY TrackId LIMIT 3
+SELECT TrackId, AlbumId FROM Track WHERE AlbumId >= 345 ORDER BY AlbumId, TrackId
+SELECT Name FROM Artist WHERE Name LIKE 'ac%' ORDER BY Name
+SELECT Name FROM Artist WHERE Name GLOB 'Ac*' ORDER BY Name
+SELECT AlbumId, ArtistId FROM Album WHERE ArtistId = 90 ORDER BY ArtistId, AlbumId
+SELECT ArtistId, COUNT(*) AS n FROM Album WHERE ArtistId IN (22, 58, 90) GROUP BY ArtistId ORDER BY ArtistId

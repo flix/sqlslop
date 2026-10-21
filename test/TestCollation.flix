@@ -32,7 +32,7 @@ def kt(x: String): Value = Value.Text(x)
 def collationColumnDefault(): Unit \ Assert =
     // the NOCASE column compares case-insensitively by default, and its index serves the seek
     Assert.assertEq(expected = Ok(Vector#{ki(1i64)} :: Vector#{ki(2i64)} :: Nil), kq("SELECT id FROM c WHERE name = 'ac/dc' ORDER BY id"));
-    Assert.assertEq(expected = Ok("SEARCH c USING INDEX c_name (name=?)"), kexplain("SELECT id FROM c WHERE name = 'ac/dc'"));
+    Assert.assertEq(expected = Ok("SEARCH c USING COVERING INDEX c_name (name=?)"), kexplain("SELECT id FROM c WHERE name = 'ac/dc'"));
     // an explicit BINARY on the comparison overrides the column and cannot use the NOCASE index
     Assert.assertEq(expected = Ok(Vector#{ki(2i64)} :: Nil), kq("SELECT id FROM c WHERE name = 'ac/dc' COLLATE BINARY"));
     Assert.assertEq(expected = Ok("SCAN c"), kexplain("SELECT id FROM c WHERE name = 'ac/dc' COLLATE BINARY"));
@@ -46,7 +46,7 @@ def collationColumnDefault(): Unit \ Assert =
         kq("SELECT COUNT(*) FROM c WHERE name IS NOT NULL GROUP BY name ORDER BY name"));
     // RTRIM index on tag: trailing spaces ignored
     Assert.assertEq(expected = Ok(Vector#{ki(3i64)} :: Nil), kq("SELECT id FROM c WHERE tag = 'z' COLLATE RTRIM"));
-    Assert.assertEq(expected = Ok("SEARCH c USING INDEX c_tag_rtrim (tag=?)"), kexplain("SELECT id FROM c WHERE tag = 'z' COLLATE RTRIM"));
+    Assert.assertEq(expected = Ok("SEARCH c USING COVERING INDEX c_tag_rtrim (tag=?)"), kexplain("SELECT id FROM c WHERE tag = 'z' COLLATE RTRIM"));
     Assert.assertEq(expected = Ok(Nil), kq("SELECT id FROM c WHERE tag = 'z'"))
 
 @Test

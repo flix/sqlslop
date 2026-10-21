@@ -102,4 +102,6 @@ def schemaRowidAliasRules(): Unit \ Assert =
     Assert.assertEq(expected = Ok(None), aliasOf("CREATE TABLE t (id TEXT PRIMARY KEY)"));
     Assert.assertEq(expected = Ok(None), aliasOf("CREATE TABLE t (a INTEGER, b INTEGER, PRIMARY KEY (a, b))"));
     Assert.assertEq(expected = Ok(None), aliasOf("CREATE TABLE t (a, b)"));
-    Assert.assertTrue(Result.isErr(aliasOf("CREATE TABLE t (k TEXT PRIMARY KEY) WITHOUT ROWID")))
+    // a WITHOUT ROWID table has no rowid to alias, even with an INTEGER PRIMARY KEY
+    Assert.assertEq(expected = Ok(None), aliasOf("CREATE TABLE t (k TEXT PRIMARY KEY) WITHOUT ROWID"));
+    Assert.assertEq(expected = Ok(None), aliasOf("CREATE TABLE t (id INTEGER PRIMARY KEY) WITHOUT ROWID"))
