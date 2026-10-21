@@ -1296,5 +1296,1087 @@
     3503
    ]
   ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n, COUNT(Composer) AS c, SUM(Milliseconds) AS s, AVG(UnitPrice) AS a, MIN(UnitPrice) AS mn, MAX(Name) AS mx, TOTAL(UnitPrice) AS t FROM Track",
+  "columns": [
+   "n",
+   "c",
+   "s",
+   "a",
+   "mn",
+   "mx",
+   "t"
+  ],
+  "rows": [
+   [
+    3503,
+    2525,
+    1378778040,
+    {
+     "real": "1.0508050242648312"
+    },
+    {
+     "real": "0.99"
+    },
+    "Último Pau-De-Arara",
+    {
+     "real": "3680.969999999704"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT g.Name, COUNT(*) AS tracks FROM Track t JOIN Genre g ON t.GenreId = g.GenreId GROUP BY g.GenreId ORDER BY tracks DESC, g.Name LIMIT 5",
+  "columns": [
+   "Name",
+   "tracks"
+  ],
+  "rows": [
+   [
+    "Rock",
+    1297
+   ],
+   [
+    "Latin",
+    579
+   ],
+   [
+    "Metal",
+    374
+   ],
+   [
+    "Alternative & Punk",
+    332
+   ],
+   [
+    "Jazz",
+    130
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT c.CustomerId, c.LastName, SUM(i.Total) AS spent FROM Customer c JOIN Invoice i ON i.CustomerId = c.CustomerId GROUP BY c.CustomerId ORDER BY spent DESC, c.CustomerId LIMIT 5",
+  "columns": [
+   "CustomerId",
+   "LastName",
+   "spent"
+  ],
+  "rows": [
+   [
+    6,
+    "Holý",
+    {
+     "real": "49.620000000000005"
+    }
+   ],
+   [
+    26,
+    "Cunningham",
+    {
+     "real": "47.620000000000005"
+    }
+   ],
+   [
+    57,
+    "Rojas",
+    {
+     "real": "46.62"
+    }
+   ],
+   [
+    45,
+    "Kovács",
+    {
+     "real": "45.62"
+    }
+   ],
+   [
+    46,
+    "O'Reilly",
+    {
+     "real": "45.62"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT BillingCountry, SUM(Total) AS total, COUNT(*) AS n FROM Invoice GROUP BY BillingCountry HAVING COUNT(*) > 20 ORDER BY total DESC",
+  "columns": [
+   "BillingCountry",
+   "total",
+   "n"
+  ],
+  "rows": [
+   [
+    "USA",
+    {
+     "real": "523.0600000000003"
+    },
+    91
+   ],
+   [
+    "Canada",
+    {
+     "real": "303.9599999999999"
+    },
+    56
+   ],
+   [
+    "France",
+    {
+     "real": "195.09999999999994"
+    },
+    35
+   ],
+   [
+    "Brazil",
+    {
+     "real": "190.09999999999997"
+    },
+    35
+   ],
+   [
+    "Germany",
+    {
+     "real": "156.48"
+    },
+    28
+   ],
+   [
+    "United Kingdom",
+    {
+     "real": "112.85999999999999"
+    },
+    21
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ar.Name AS artist, al.Title, COUNT(t.TrackId) AS tracks FROM Artist ar LEFT JOIN Album al ON al.ArtistId = ar.ArtistId LEFT JOIN Track t ON t.AlbumId = al.AlbumId GROUP BY ar.ArtistId, al.AlbumId ORDER BY tracks DESC, artist, al.Title LIMIT 5",
+  "columns": [
+   "artist",
+   "Title",
+   "tracks"
+  ],
+  "rows": [
+   [
+    "Lenny Kravitz",
+    "Greatest Hits",
+    57
+   ],
+   [
+    "Chico Buarque",
+    "Minha Historia",
+    34
+   ],
+   [
+    "Eric Clapton",
+    "Unplugged",
+    30
+   ],
+   [
+    "Lost",
+    "Lost, Season 3",
+    26
+   ],
+   [
+    "Lost",
+    "Lost, Season 1",
+    25
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ar.Name FROM Artist ar LEFT JOIN Album al ON al.ArtistId = ar.ArtistId WHERE al.AlbumId IS NULL ORDER BY ar.Name LIMIT 5",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "A Cor Do Som"
+   ],
+   [
+    "Academy of St. Martin in the Fields, Sir Neville Marriner & William Bennett"
+   ],
+   [
+    "Aerosmith & Sierra Leone's Refugee Allstars"
+   ],
+   [
+    "Avril Lavigne"
+   ],
+   [
+    "Azymuth"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT DISTINCT BillingCountry FROM Invoice ORDER BY BillingCountry",
+  "columns": [
+   "BillingCountry"
+  ],
+  "rows": [
+   [
+    "Argentina"
+   ],
+   [
+    "Australia"
+   ],
+   [
+    "Austria"
+   ],
+   [
+    "Belgium"
+   ],
+   [
+    "Brazil"
+   ],
+   [
+    "Canada"
+   ],
+   [
+    "Chile"
+   ],
+   [
+    "Czech Republic"
+   ],
+   [
+    "Denmark"
+   ],
+   [
+    "Finland"
+   ],
+   [
+    "France"
+   ],
+   [
+    "Germany"
+   ],
+   [
+    "Hungary"
+   ],
+   [
+    "India"
+   ],
+   [
+    "Ireland"
+   ],
+   [
+    "Italy"
+   ],
+   [
+    "Netherlands"
+   ],
+   [
+    "Norway"
+   ],
+   [
+    "Poland"
+   ],
+   [
+    "Portugal"
+   ],
+   [
+    "Spain"
+   ],
+   [
+    "Sweden"
+   ],
+   [
+    "USA"
+   ],
+   [
+    "United Kingdom"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT DISTINCT UnitPrice FROM Track ORDER BY UnitPrice",
+  "columns": [
+   "UnitPrice"
+  ],
+  "rows": [
+   [
+    {
+     "real": "0.99"
+    }
+   ],
+   [
+    {
+     "real": "1.99"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(DISTINCT BillingCountry) AS countries, COUNT(DISTINCT CustomerId) AS customers FROM Invoice",
+  "columns": [
+   "countries",
+   "customers"
+  ],
+  "rows": [
+   [
+    24,
+    59
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT AlbumId, GROUP_CONCAT(TrackId, ';') AS ids FROM Track WHERE AlbumId IN (1, 2) GROUP BY AlbumId ORDER BY AlbumId",
+  "columns": [
+   "AlbumId",
+   "ids"
+  ],
+  "rows": [
+   [
+    1,
+    "1;6;7;8;9;10;11;12;13;14"
+   ],
+   [
+    2,
+    "2"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT GROUP_CONCAT(Name) AS names FROM Genre WHERE GenreId < 4",
+  "columns": [
+   "names"
+  ],
+  "rows": [
+   [
+    "Rock,Jazz,Metal"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT MediaTypeId, COUNT(*) AS n, MIN(Milliseconds) AS shortest, MAX(Milliseconds) AS longest, AVG(Bytes) AS avg_bytes FROM Track GROUP BY MediaTypeId ORDER BY MediaTypeId",
+  "columns": [
+   "MediaTypeId",
+   "n",
+   "shortest",
+   "longest",
+   "avg_bytes"
+  ],
+  "rows": [
+   [
+    1,
+    3034,
+    1071,
+    1612329,
+    {
+     "real": "8630428.7656559"
+    }
+   ],
+   [
+    2,
+    237,
+    66639,
+    672773,
+    {
+     "real": "4663795.573839663"
+    }
+   ],
+   [
+    3,
+    214,
+    112712,
+    5286953,
+    {
+     "real": "420493713.0140187"
+    }
+   ],
+   [
+    4,
+    7,
+    51780,
+    493573,
+    {
+     "real": "8759372.42857143"
+    }
+   ],
+   [
+    5,
+    11,
+    172710,
+    366085,
+    {
+     "real": "4476793.818181818"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT e.FirstName AS employee, m.FirstName AS manager FROM Employee e LEFT JOIN Employee m ON e.ReportsTo = m.EmployeeId ORDER BY e.EmployeeId",
+  "columns": [
+   "employee",
+   "manager"
+  ],
+  "rows": [
+   [
+    "Andrew",
+    null
+   ],
+   [
+    "Nancy",
+    "Andrew"
+   ],
+   [
+    "Jane",
+    "Nancy"
+   ],
+   [
+    "Margaret",
+    "Nancy"
+   ],
+   [
+    "Steve",
+    "Nancy"
+   ],
+   [
+    "Michael",
+    "Andrew"
+   ],
+   [
+    "Robert",
+    "Michael"
+   ],
+   [
+    "Laura",
+    "Michael"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT t.Name, al.Title, ar.Name AS artist FROM Track t JOIN Album al ON t.AlbumId = al.AlbumId JOIN Artist ar ON al.ArtistId = ar.ArtistId WHERE t.TrackId IN (1, 2, 3) ORDER BY t.TrackId",
+  "columns": [
+   "Name",
+   "Title",
+   "artist"
+  ],
+  "rows": [
+   [
+    "For Those About To Rock (We Salute You)",
+    "For Those About To Rock We Salute You",
+    "AC/DC"
+   ],
+   [
+    "Balls to the Wall",
+    "Balls to the Wall",
+    "Accept"
+   ],
+   [
+    "Fast As a Shark",
+    "Restless and Wild",
+    "Accept"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT p.Name, COUNT(pt.TrackId) AS n FROM Playlist p LEFT JOIN PlaylistTrack pt ON pt.PlaylistId = p.PlaylistId GROUP BY p.PlaylistId ORDER BY n DESC, p.PlaylistId LIMIT 5",
+  "columns": [
+   "Name",
+   "n"
+  ],
+  "rows": [
+   [
+    "Music",
+    3290
+   ],
+   [
+    "Music",
+    3290
+   ],
+   [
+    "90’s Music",
+    1477
+   ],
+   [
+    "TV Shows",
+    213
+   ],
+   [
+    "TV Shows",
+    213
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Country, COUNT(*) AS n FROM Customer GROUP BY Country HAVING n > 2 ORDER BY n DESC, Country",
+  "columns": [
+   "Country",
+   "n"
+  ],
+  "rows": [
+   [
+    "USA",
+    13
+   ],
+   [
+    "Canada",
+    8
+   ],
+   [
+    "Brazil",
+    5
+   ],
+   [
+    "France",
+    5
+   ],
+   [
+    "Germany",
+    4
+   ],
+   [
+    "United Kingdom",
+    3
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n, SUM(TrackId) AS s, MIN(Name) AS m, AVG(UnitPrice) AS a, TOTAL(UnitPrice) AS t, GROUP_CONCAT(Name) AS g FROM Track WHERE 0",
+  "columns": [
+   "n",
+   "s",
+   "m",
+   "a",
+   "t",
+   "g"
+  ],
+  "rows": [
+   [
+    0,
+    null,
+    null,
+    null,
+    {
+     "real": "0.0"
+    },
+    null
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT MAX(Total) AS m, InvoiceId FROM Invoice",
+  "columns": [
+   "m",
+   "InvoiceId"
+  ],
+  "rows": [
+   [
+    {
+     "real": "25.86"
+    },
+    404
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT MIN(Total) AS m, InvoiceId, BillingCountry FROM Invoice",
+  "columns": [
+   "m",
+   "InvoiceId",
+   "BillingCountry"
+  ],
+  "rows": [
+   [
+    {
+     "real": "0.99"
+    },
+    6,
+    "Germany"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT GenreId, TrackId FROM Track WHERE GenreId IN (1, 2) GROUP BY GenreId",
+  "columns": [
+   "GenreId",
+   "TrackId"
+  ],
+  "rows": [
+   [
+    1,
+    1
+   ],
+   [
+    2,
+    63
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) + 1 AS n1, 'tracks: ' || COUNT(*) AS label FROM Track WHERE GenreId = 1",
+  "columns": [
+   "n1",
+   "label"
+  ],
+  "rows": [
+   [
+    1298,
+    "tracks: 1297"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT GenreId, COUNT(*) AS n FROM Track GROUP BY GenreId ORDER BY 2 DESC, 1 LIMIT 3",
+  "columns": [
+   "GenreId",
+   "n"
+  ],
+  "rows": [
+   [
+    1,
+    1297
+   ],
+   [
+    7,
+    579
+   ],
+   [
+    3,
+    374
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT a.Title, COUNT(*) AS n FROM Album a, Track t WHERE t.AlbumId = a.AlbumId GROUP BY a.AlbumId ORDER BY n DESC, a.Title LIMIT 3",
+  "columns": [
+   "Title",
+   "n"
+  ],
+  "rows": [
+   [
+    "Greatest Hits",
+    57
+   ],
+   [
+    "Minha Historia",
+    34
+   ],
+   [
+    "Unplugged",
+    30
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT SUM(UnitPrice * Quantity) AS revenue FROM InvoiceLine",
+  "columns": [
+   "revenue"
+  ],
+  "rows": [
+   [
+    {
+     "real": "2328.599999999957"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT AVG(Milliseconds) AS avg_ms, SUM(Milliseconds) / COUNT(*) AS int_avg FROM Track",
+  "columns": [
+   "avg_ms",
+   "int_avg"
+  ],
+  "rows": [
+   [
+    {
+     "real": "393599.2121039109"
+    },
+    393599
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT typeof(SUM(TrackId)) AS ts, typeof(SUM(UnitPrice)) AS tr, typeof(AVG(TrackId)) AS ta, typeof(TOTAL(TrackId)) AS tt, typeof(COUNT(*)) AS tc FROM Track",
+  "columns": [
+   "ts",
+   "tr",
+   "ta",
+   "tt",
+   "tc"
+  ],
+  "rows": [
+   [
+    "integer",
+    "real",
+    "real",
+    "real",
+    "integer"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT SUM(Composer) AS s, MIN(Composer) AS mn, AVG(Composer) AS a, TOTAL(Composer) AS t FROM Track WHERE Composer IS NULL",
+  "columns": [
+   "s",
+   "mn",
+   "a",
+   "t"
+  ],
+  "rows": [
+   [
+    null,
+    null,
+    null,
+    {
+     "real": "0.0"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ar.Name, COUNT(al.AlbumId) AS albums FROM Artist ar LEFT JOIN Album al ON al.ArtistId = ar.ArtistId GROUP BY ar.ArtistId HAVING albums = 0 ORDER BY ar.Name LIMIT 5",
+  "columns": [
+   "Name",
+   "albums"
+  ],
+  "rows": [
+   [
+    "A Cor Do Som",
+    0
+   ],
+   [
+    "Academy of St. Martin in the Fields, Sir Neville Marriner & William Bennett",
+    0
+   ],
+   [
+    "Aerosmith & Sierra Leone's Refugee Allstars",
+    0
+   ],
+   [
+    "Avril Lavigne",
+    0
+   ],
+   [
+    "Azymuth",
+    0
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT c.FirstName, c.LastName, e.FirstName AS rep FROM Customer c JOIN Employee e ON c.SupportRepId = e.EmployeeId WHERE c.CustomerId <= 3 ORDER BY c.CustomerId",
+  "columns": [
+   "FirstName",
+   "LastName",
+   "rep"
+  ],
+  "rows": [
+   [
+    "Luís",
+    "Gonçalves",
+    "Jane"
+   ],
+   [
+    "Leonie",
+    "Köhler",
+    "Steve"
+   ],
+   [
+    "François",
+    "Tremblay",
+    "Jane"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT t.TrackId, t.Name FROM Track t JOIN Album al ON t.AlbumId = al.AlbumId AND al.ArtistId = 1 ORDER BY t.TrackId LIMIT 3",
+  "columns": [
+   "TrackId",
+   "Name"
+  ],
+  "rows": [
+   [
+    1,
+    "For Those About To Rock (We Salute You)"
+   ],
+   [
+    6,
+    "Put The Finger On You"
+   ],
+   [
+    7,
+    "Let's Get It Up"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n, COUNT(al.AlbumId) AS matched FROM Track t LEFT JOIN Album al ON t.AlbumId = al.AlbumId AND al.AlbumId > 100",
+  "columns": [
+   "n",
+   "matched"
+  ],
+  "rows": [
+   [
+    3503,
+    2227
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n FROM Artist ar CROSS JOIN MediaType mt",
+  "columns": [
+   "n"
+  ],
+  "rows": [
+   [
+    1375
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT MIN(Name) AS first, MAX(Name) AS last FROM Artist",
+  "columns": [
+   "first",
+   "last"
+  ],
+  "rows": [
+   [
+    "A Cor Do Som",
+    "Zeca Pagodinho"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT GROUP_CONCAT(DISTINCT MediaTypeId) AS types FROM Track",
+  "columns": [
+   "types"
+  ],
+  "rows": [
+   [
+    "1,2,3,4,5"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) FROM Track HAVING COUNT(*) > 1",
+  "columns": [
+   "COUNT(*)"
+  ],
+  "rows": [
+   [
+    3503
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT il.InvoiceId, SUM(il.UnitPrice * il.Quantity) AS computed, i.Total FROM InvoiceLine il JOIN Invoice i ON i.InvoiceId = il.InvoiceId GROUP BY il.InvoiceId HAVING computed != i.Total ORDER BY il.InvoiceId LIMIT 3",
+  "columns": [
+   "InvoiceId",
+   "computed",
+   "Total"
+  ],
+  "rows": [
+   [
+    5,
+    {
+     "real": "13.860000000000001"
+    },
+    {
+     "real": "13.86"
+    }
+   ],
+   [
+    12,
+    {
+     "real": "13.860000000000001"
+    },
+    {
+     "real": "13.86"
+    }
+   ],
+   [
+    19,
+    {
+     "real": "13.860000000000001"
+    },
+    {
+     "real": "13.86"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT i.InvoiceId, i.Total FROM Invoice i JOIN Customer c ON c.CustomerId = i.CustomerId WHERE c.Country = 'Brazil' AND i.Total > 10 ORDER BY i.Total DESC, i.InvoiceId",
+  "columns": [
+   "InvoiceId",
+   "Total"
+  ],
+  "rows": [
+   [
+    68,
+    {
+     "real": "13.86"
+    }
+   ],
+   [
+    166,
+    {
+     "real": "13.86"
+    }
+   ],
+   [
+    264,
+    {
+     "real": "13.86"
+    }
+   ],
+   [
+    327,
+    {
+     "real": "13.86"
+    }
+   ],
+   [
+    383,
+    {
+     "real": "13.86"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT DISTINCT al.ArtistId FROM Album al JOIN Track t ON t.AlbumId = al.AlbumId WHERE t.GenreId = 2 ORDER BY al.ArtistId LIMIT 5",
+  "columns": [
+   "ArtistId"
+  ],
+  "rows": [
+   [
+    6
+   ],
+   [
+    10
+   ],
+   [
+    27
+   ],
+   [
+    53
+   ],
+   [
+    68
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ar.Name, al.Title FROM Artist ar JOIN Album al ON ar.ArtistId = al.ArtistId WHERE ar.Name LIKE 'Ant%' ORDER BY al.AlbumId",
+  "columns": [
+   "Name",
+   "Title"
+  ],
+  "rows": [
+   [
+    "Antônio Carlos Jobim",
+    "Warner 25 Anos"
+   ],
+   [
+    "Antônio Carlos Jobim",
+    "Chill: Brazil (Disc 2)"
+   ],
+   [
+    "Antal Doráti & London Symphony Orchestra",
+    "Tchaikovsky: 1812 Festival Overture, Op.49, Capriccio Italien & Beethoven: Wellington's Victory"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Composer, COUNT(*) AS n FROM Track GROUP BY Composer ORDER BY n DESC, Composer LIMIT 3",
+  "columns": [
+   "Composer",
+   "n"
+  ],
+  "rows": [
+   [
+    null,
+    978
+   ],
+   [
+    "Steve Harris",
+    80
+   ],
+   [
+    "U2",
+    44
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT UnitPrice, COUNT(*) AS n FROM Track GROUP BY UnitPrice ORDER BY UnitPrice",
+  "columns": [
+   "UnitPrice",
+   "n"
+  ],
+  "rows": [
+   [
+    {
+     "real": "0.99"
+    },
+    3290
+   ],
+   [
+    {
+     "real": "1.99"
+    },
+    213
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT t.TrackId, t.Name, g.Name AS genre, mt.Name AS media FROM Track t LEFT JOIN Genre g ON g.GenreId = t.GenreId LEFT JOIN MediaType mt ON mt.MediaTypeId = t.MediaTypeId WHERE t.TrackId BETWEEN 3500 AND 3503 ORDER BY t.TrackId",
+  "columns": [
+   "TrackId",
+   "Name",
+   "genre",
+   "media"
+  ],
+  "rows": [
+   [
+    3500,
+    "String Quartet No. 12 in C Minor, D. 703 \"Quartettsatz\": II. Andante - Allegro assai",
+    "Classical",
+    "Protected AAC audio file"
+   ],
+   [
+    3501,
+    "L'orfeo, Act 3, Sinfonia (Orchestra)",
+    "Classical",
+    "Protected AAC audio file"
+   ],
+   [
+    3502,
+    "Quintet for Horn, Violin, 2 Violas, and Cello in E Flat Major, K. 407/386c: III. Allegro",
+    "Classical",
+    "Protected AAC audio file"
+   ],
+   [
+    3503,
+    "Koyaanisqatsi",
+    "Soundtrack",
+    "Protected AAC audio file"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT SUM(Total) AS total, BillingCountry FROM Invoice WHERE BillingCountry IN ('USA', 'Canada', 'Nowhere') GROUP BY BillingCountry ORDER BY BillingCountry",
+  "columns": [
+   "total",
+   "BillingCountry"
+  ],
+  "rows": [
+   [
+    {
+     "real": "303.9599999999999"
+    },
+    "Canada"
+   ],
+   [
+    {
+     "real": "523.0600000000003"
+    },
+    "USA"
+   ]
+  ]
  }
 ]

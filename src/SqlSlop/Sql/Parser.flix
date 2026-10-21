@@ -32,7 +32,7 @@ pub mod SqlSlop.Sql.Parser {
     /// Parses one statement, optionally terminated by `;`.
     ///
     pub def parseStatement(sql: String): Stmt \ Fail =
-        Cursor.runWith(Lexer.tokenize(sql), () -> {
+        Cursor.runWith(sql, Lexer.tokenize(sql), () -> {
             let s = statement();
             let _ = acceptSym(";");
             expectEof();
@@ -51,7 +51,7 @@ pub mod SqlSlop.Sql.Parser {
     /// Parses a stand-alone expression.
     ///
     pub def parseExpr(sql: String): Expr \ Fail =
-        Cursor.runWith(Lexer.tokenize(sql), () -> {
+        Cursor.runWith(sql, Lexer.tokenize(sql), () -> {
             let e = expr();
             expectEof();
             e
@@ -143,12 +143,14 @@ pub mod SqlSlop.Sql.Parser {
             Cursor.advance();
             ResultColumn.AllOf(Some(t))
         } else {
+            let start = Cursor.position();
             let e = expr();
+            let text = Cursor.source(start, Cursor.lastEnd());
             let asName =
                 if (accept("AS")) Some(identifier())
                 else if (startsIdentifier()) Some(identifier())
                 else None;
-            ResultColumn.Col(e, asName)
+            ResultColumn.Col(e, asName, text)
         }
 
     def tableRef(): TableRef \ {Cursor, Fail} =
@@ -310,8 +312,8 @@ pub mod SqlSlop.Sql.Parser {
             expectSym(")");
             Expr.Cast(e, t)
         }
-        case Token.Word(w) if nextIsParen => { Cursor.advance(); call(String.toLowerCase(w)) }
-        case Token.Quoted(w) if nextIsParen => { Cursor.advance(); call(String.toLowerCase(w)) }
+        case Token.Word(w) if nextIsParen => { Cursor.advance(); call(w) }
+        case Token.Quoted(w) if nextIsParen => { Cursor.advance(); call(w) }
         case Token.Word(w) if SqlSlop.Sql.isReserved(w) => failHere("unexpected keyword '${w}'")
         case Token.Word(_) => columnRef()
         case Token.Quoted(_) => columnRef()

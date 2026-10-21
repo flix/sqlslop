@@ -162,6 +162,15 @@ pub mod SqlSlop.Eval {
     }
 
     ///
+    /// Normalises a value for use as a GROUP BY / DISTINCT key under the
+    /// comparison rules: integral reals (including -0.0) become integers.
+    ///
+    pub def normalizeKey(v: Value): Value = match v {
+        case Value.Real(_) => integralToInteger(v)
+        case _             => v
+    }
+
+    ///
     /// The text of a value; NULL has none. Blobs are read as UTF-8.
     ///
     pub def toText(v: Value): Option[String] = match v {

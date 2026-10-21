@@ -20,7 +20,7 @@ pub mod SqlSlop.Sql.Lexer {
         let sq = at0("'");
         let dq = at0("\"");
         let bt = at0("`");
-        let push = (t, p) -> MutList.push({ token = t, pos = p }, out);
+        let push = (t, p, e) -> MutList.push({ token = t, pos = p, end = e }, out);
         // Scan from `i` while `pred` holds; returns the end index.
         def scanWhile(i, pred) = if (i < n and pred(at(i))) scanWhile(i + 1, pred) else i;
         // Body of a quoted string or identifier; `q` is the quote char and `qq` escapes it.
@@ -37,7 +37,7 @@ pub mod SqlSlop.Sql.Lexer {
                 let e = scanWhile(i + 2, Char.isHexDigit);
                 match Int64.fromString("0" + String.slice(start = i + 1, end = e, sql)) {
                     case _ => match parseHex(String.slice(start = i + 2, end = e, sql)) {
-                        case Some(v) => { push(Token.IntLit(v), i); e }
+                        case Some(v) => { push(Token.IntLit(v), i, e); e }
                         case None    => fail("invalid hex literal", i)
                     }
                 }
@@ -53,20 +53,20 @@ pub mod SqlSlop.Sql.Lexer {
                 let text = String.slice(start = i, end = e3, sql);
                 if (e3 == e1) {
                     match Int64.fromString(text) {
-                        case Some(v) => { push(Token.IntLit(v), i); e3 }
+                        case Some(v) => { push(Token.IntLit(v), i, e3); e3 }
                         case None    => match Float64.fromString(text) {
-                            case Some(r) => { push(Token.RealLit(r), i); e3 }
+                            case Some(r) => { push(Token.RealLit(r), i, e3); e3 }
                             case None    => fail("invalid number '${text}'", i)
                         }
                     }
                 } else match Float64.fromString(text) {
-                    case Some(r) => { push(Token.RealLit(r), i); e3 }
+                    case Some(r) => { push(Token.RealLit(r), i, e3); e3 }
                     case None    => fail("invalid number '${text}'", i)
                 }
             }
         };
         def loop(i) = {
-            if (i >= n) push(Token.Eof, n)
+            if (i >= n) push(Token.Eof, n, n)
             else {
                 let c = at(i);
                 if (Char.isWhitespace(c)) loop(i + 1)
@@ -80,41 +80,41 @@ pub mod SqlSlop.Sql.Lexer {
                 else if (Char.isDigit(c) or (c == '.' and i + 1 < n and Char.isDigit(at(i + 1)))) loop(number(i))
                 else if (c == sq) {
                     let (s, e) = quoted(i + 1, sq, "", i, "string");
-                    push(Token.StrLit(s), i);
+                    push(Token.StrLit(s), i, e);
                     loop(e)
                 }
                 else if ((c == 'x' or c == 'X') and i + 1 < n and at(i + 1) == sq) {
                     let (hex, e) = quoted(i + 2, sq, "", i, "blob literal");
                     match Util.Codec.decodeHex(hex) {
-                        case Ok(bytes) if Int32.remainder(String.length(hex), 2) == 0 => { push(Token.BlobLit(bytes), i); loop(e) }
+                        case Ok(bytes) if Int32.remainder(String.length(hex), 2) == 0 => { push(Token.BlobLit(bytes), i, e); loop(e) }
                         case _ => fail("invalid blob literal", i)
                     }
                 }
                 else if (c == dq or c == bt) {
                     let (s, e) = quoted(i + 1, c, "", i, "quoted identifier");
-                    push(Token.Quoted(s), i);
+                    push(Token.Quoted(s), i, e);
                     loop(e)
                 }
                 else if (c == '[') {
                     let e = scanWhile(i + 1, ch -> ch != ']');
                     if (e >= n) fail("unterminated [identifier]", i)
                     else {
-                        push(Token.Quoted(String.slice(start = i + 1, end = e, sql)), i);
+                        push(Token.Quoted(String.slice(start = i + 1, end = e, sql)), i, e + 1);
                         loop(e + 1)
                     }
                 }
                 else if (Char.isLetter(c) or c == '_') {
                     let e = scanWhile(i, ch -> Char.isLetterOrDigit(ch) or ch == '_' or ch == '$');
-                    push(Token.Word(String.slice(start = i, end = e, sql)), i);
+                    push(Token.Word(String.slice(start = i, end = e, sql)), i, e);
                     loop(e)
                 }
                 else {
                     let two = if (i + 1 < n) String.slice(start = i, end = i + 2, sql) else "";
                     if (List.memberOf(two, "||" :: "<=" :: ">=" :: "<>" :: "!=" :: "==" :: "<<" :: ">>" :: Nil)) {
-                        push(Token.Sym(two), i);
+                        push(Token.Sym(two), i, i + 2);
                         loop(i + 2)
                     } else if (List.memberOf(c, '(' :: ')' :: ',' :: '.' :: ';' :: '*' :: '+' :: '-' :: '/' :: '%' :: '=' :: '<' :: '>' :: '&' :: '|' :: '~' :: Nil)) {
-                        push(Token.Sym(Char.toString(c)), i);
+                        push(Token.Sym(Char.toString(c)), i, i + 1);
                         loop(i + 1)
                     } else fail("unexpected character '${c}'", i)
                 }

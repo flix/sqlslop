@@ -20,9 +20,9 @@ pub mod SqlSlop.Sql.Token {
     }
 
     ///
-    /// A token with the character offset where it starts.
+    /// A token with the character offsets where it starts and ends.
     ///
-    pub type alias Spanned = { token = Token, pos = Int32 }
+    pub type alias Spanned = { token = Token, pos = Int32, end = Int32 }
 
     ///
     /// Returns `true` if `t` is the bare word `kw`, ignoring case. `kw` is upper case.

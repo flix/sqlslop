@@ -29,7 +29,7 @@ def execSelectStar(): Unit \ Assert = match tiny("SELECT * FROM t") {
 def execProjectionAndAliases(): Unit \ Assert = match tiny("SELECT name AS n, score * 2 AS doubled, id + 1, rowid, flag FROM t WHERE id = 1") {
     case Err(e) => Assert.fail(SqlError.message(e))
     case Ok((cols, rows)) =>
-        Assert.assertEq(expected = Vector#{"n", "doubled", "(id + 1)", "id", "flag"}, cols);
+        Assert.assertEq(expected = Vector#{"n", "doubled", "id + 1", "id", "flag"}, cols);
         Assert.assertEq(expected = Vector#{ex_t("alpha"), Value.Real(1.98f64), ex_i(2i64), ex_i(1i64), ex_i(0i64)} :: Nil, rows)
 }
 
@@ -120,8 +120,8 @@ def execErrors(): Unit \ Assert =
     Assert.assertEq(expected = "runtime error: no such column: nope", err("SELECT nope FROM t"));
     Assert.assertEq(expected = "runtime error: no such column: x.id", err("SELECT x.id FROM t"));
     Assert.assertEq(expected = "runtime error: no such function: nosuch/1", err("SELECT nosuch(1) FROM t"));
-    Assert.assertTrue(String.startsWith(prefix = "unsupported: aggregate", err("SELECT count(*) FROM t")));
-    Assert.assertTrue(String.startsWith(prefix = "unsupported: JOIN", err("SELECT * FROM t JOIN t")));
+    Assert.assertEq(expected = "runtime error: no such table: nope", err("SELECT * FROM t JOIN nope"));
+    Assert.assertEq(expected = "runtime error: ambiguous column name: id", err("SELECT id FROM t JOIN t"));
     Assert.assertTrue(String.startsWith(prefix = "parse error at 13", err("SELECT * FROM")));
     Assert.assertTrue(String.startsWith(prefix = "runtime error: no such column: id", err("SELECT id")))
 

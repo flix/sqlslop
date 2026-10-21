@@ -49,15 +49,15 @@ pub mod SqlSlop.Sql.Ast {
         // optional base, (when, then) pairs, optional else
         case Case(Option[Expr], List[(Expr, Expr)], Option[Expr])
         case Cast(Expr, String)
-        // lower-case function name, DISTINCT flag, arguments
+        // function name as written, DISTINCT flag, arguments
         case Call(String, Bool, List[Expr])
     }
 
     pub enum ResultColumn {
         // `*` or `t.*`
         case AllOf(Option[String])
-        // expression with optional alias
-        case Col(Expr, Option[String])
+        // expression, optional alias, and the expression's source text (its default name)
+        case Col(Expr, Option[String], String)
     }
 
     pub type alias TableRef = { name = String, asName = Option[String] }
@@ -143,14 +143,45 @@ pub mod SqlSlop.Sql.Ast {
     }
 
     ///
+    /// Returns `true` if `name` (any case) is an aggregate function.
+    ///
+    pub def isAggregateName(name: String): Bool =
+        List.memberOf(String.toLowerCase(name), "count" :: "sum" :: "total" :: "avg" :: "min" :: "max" :: "group_concat" :: Nil)
+
+    ///
+    /// Returns `true` if the expression contains an aggregate call. `min`
+    /// and `max` count only with one argument (otherwise they are scalar).
+    ///
+    pub def containsAggregate(e: Expr): Bool = match e {
+        case Expr.Lit(_)                 => false
+        case Expr.Column(_, _)           => false
+        case Expr.Star(_)                => false
+        case Expr.Unary(_, a)            => containsAggregate(a)
+        case Expr.Binary(_, a, b)        => containsAggregate(a) or containsAggregate(b)
+        case Expr.Like(_, a, p, esc)     => containsAggregate(a) or containsAggregate(p) or Option.exists(containsAggregate, esc)
+        case Expr.In(_, a, xs)           => containsAggregate(a) or List.exists(containsAggregate, xs)
+        case Expr.Between(_, a, lo, hi)  => containsAggregate(a) or containsAggregate(lo) or containsAggregate(hi)
+        case Expr.Case(b, ws, els)       => Option.exists(containsAggregate, b) or List.exists(w -> containsAggregate(fst(w)) or containsAggregate(snd(w)), ws) or Option.exists(containsAggregate, els)
+        case Expr.Cast(a, _)             => containsAggregate(a)
+        case Expr.Call(f, _, args)       => isAggregateCall(f, args) or List.exists(containsAggregate, args)
+    }
+
+    ///
+    /// `min(x)`/`max(x)` with one argument aggregate; with more they are scalar.
+    ///
+    pub def isAggregateCall(f: String, args: List[Expr]): Bool =
+        let lower = String.toLowerCase(f);
+        if (lower == "min" or lower == "max") List.length(args) == 1 else isAggregateName(lower)
+
+    ///
     /// Prints a SELECT statement in canonical form.
     ///
     pub def selectToSql(s: Select): String =
         let cols = List.map(c -> match c {
             case ResultColumn.AllOf(None)    => "*"
             case ResultColumn.AllOf(Some(t)) => "${ident(t)}.*"
-            case ResultColumn.Col(e, None)   => exprToSql(e)
-            case ResultColumn.Col(e, Some(a)) => "${exprToSql(e)} AS ${ident(a)}"
+            case ResultColumn.Col(e, None, _)   => exprToSql(e)
+            case ResultColumn.Col(e, Some(a), _) => "${exprToSql(e)} AS ${ident(a)}"
         }, s#columns) |> List.join(", ");
         let source = match s#source {
             case None => ""

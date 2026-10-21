@@ -47,4 +47,48 @@ SELECT 0.1 + 0.2 AS sum1, 1e300 * 10 AS big, 1.0 / 3 AS third, 100.0 AS hundred,
 SELECT (0.1 + 0.2) || '' AS sum1, (1e300 * 10) || '' AS big, (1.0 / 3) || '' AS third, 100.0 || '' AS hundred, 1e-5 || '' AS small, 2.5e15 || '' AS fifteen, 1e15 || '' AS edge, 123456.789 || '' AS mid, 0.000123 || '' AS tiny, 1e16 || '' AS sixteen
 SELECT CustomerId, Company FROM Customer WHERE Company IS NULL AND CustomerId < 15 ORDER BY CustomerId
 SELECT EmployeeId, LastName, HireDate FROM Employee WHERE HireDate < '2003-01-01' ORDER BY HireDate, EmployeeId
+# ---- M6: aggregates, GROUP BY / HAVING, DISTINCT, joins
 SELECT COUNT(*) FROM Track
+SELECT COUNT(*) AS n, COUNT(Composer) AS c, SUM(Milliseconds) AS s, AVG(UnitPrice) AS a, MIN(UnitPrice) AS mn, MAX(Name) AS mx, TOTAL(UnitPrice) AS t FROM Track
+SELECT g.Name, COUNT(*) AS tracks FROM Track t JOIN Genre g ON t.GenreId = g.GenreId GROUP BY g.GenreId ORDER BY tracks DESC, g.Name LIMIT 5
+SELECT c.CustomerId, c.LastName, SUM(i.Total) AS spent FROM Customer c JOIN Invoice i ON i.CustomerId = c.CustomerId GROUP BY c.CustomerId ORDER BY spent DESC, c.CustomerId LIMIT 5
+SELECT BillingCountry, SUM(Total) AS total, COUNT(*) AS n FROM Invoice GROUP BY BillingCountry HAVING COUNT(*) > 20 ORDER BY total DESC
+SELECT ar.Name AS artist, al.Title, COUNT(t.TrackId) AS tracks FROM Artist ar LEFT JOIN Album al ON al.ArtistId = ar.ArtistId LEFT JOIN Track t ON t.AlbumId = al.AlbumId GROUP BY ar.ArtistId, al.AlbumId ORDER BY tracks DESC, artist, al.Title LIMIT 5
+SELECT ar.Name FROM Artist ar LEFT JOIN Album al ON al.ArtistId = ar.ArtistId WHERE al.AlbumId IS NULL ORDER BY ar.Name LIMIT 5
+SELECT DISTINCT BillingCountry FROM Invoice ORDER BY BillingCountry
+SELECT DISTINCT UnitPrice FROM Track ORDER BY UnitPrice
+SELECT COUNT(DISTINCT BillingCountry) AS countries, COUNT(DISTINCT CustomerId) AS customers FROM Invoice
+SELECT AlbumId, GROUP_CONCAT(TrackId, ';') AS ids FROM Track WHERE AlbumId IN (1, 2) GROUP BY AlbumId ORDER BY AlbumId
+SELECT GROUP_CONCAT(Name) AS names FROM Genre WHERE GenreId < 4
+SELECT MediaTypeId, COUNT(*) AS n, MIN(Milliseconds) AS shortest, MAX(Milliseconds) AS longest, AVG(Bytes) AS avg_bytes FROM Track GROUP BY MediaTypeId ORDER BY MediaTypeId
+SELECT e.FirstName AS employee, m.FirstName AS manager FROM Employee e LEFT JOIN Employee m ON e.ReportsTo = m.EmployeeId ORDER BY e.EmployeeId
+SELECT t.Name, al.Title, ar.Name AS artist FROM Track t JOIN Album al ON t.AlbumId = al.AlbumId JOIN Artist ar ON al.ArtistId = ar.ArtistId WHERE t.TrackId IN (1, 2, 3) ORDER BY t.TrackId
+SELECT p.Name, COUNT(pt.TrackId) AS n FROM Playlist p LEFT JOIN PlaylistTrack pt ON pt.PlaylistId = p.PlaylistId GROUP BY p.PlaylistId ORDER BY n DESC, p.PlaylistId LIMIT 5
+SELECT Country, COUNT(*) AS n FROM Customer GROUP BY Country HAVING n > 2 ORDER BY n DESC, Country
+SELECT COUNT(*) AS n, SUM(TrackId) AS s, MIN(Name) AS m, AVG(UnitPrice) AS a, TOTAL(UnitPrice) AS t, GROUP_CONCAT(Name) AS g FROM Track WHERE 0
+SELECT MAX(Total) AS m, InvoiceId FROM Invoice
+SELECT MIN(Total) AS m, InvoiceId, BillingCountry FROM Invoice
+SELECT GenreId, TrackId FROM Track WHERE GenreId IN (1, 2) GROUP BY GenreId
+SELECT COUNT(*) + 1 AS n1, 'tracks: ' || COUNT(*) AS label FROM Track WHERE GenreId = 1
+SELECT GenreId, COUNT(*) AS n FROM Track GROUP BY GenreId ORDER BY 2 DESC, 1 LIMIT 3
+SELECT a.Title, COUNT(*) AS n FROM Album a, Track t WHERE t.AlbumId = a.AlbumId GROUP BY a.AlbumId ORDER BY n DESC, a.Title LIMIT 3
+SELECT SUM(UnitPrice * Quantity) AS revenue FROM InvoiceLine
+SELECT AVG(Milliseconds) AS avg_ms, SUM(Milliseconds) / COUNT(*) AS int_avg FROM Track
+SELECT typeof(SUM(TrackId)) AS ts, typeof(SUM(UnitPrice)) AS tr, typeof(AVG(TrackId)) AS ta, typeof(TOTAL(TrackId)) AS tt, typeof(COUNT(*)) AS tc FROM Track
+SELECT SUM(Composer) AS s, MIN(Composer) AS mn, AVG(Composer) AS a, TOTAL(Composer) AS t FROM Track WHERE Composer IS NULL
+SELECT ar.Name, COUNT(al.AlbumId) AS albums FROM Artist ar LEFT JOIN Album al ON al.ArtistId = ar.ArtistId GROUP BY ar.ArtistId HAVING albums = 0 ORDER BY ar.Name LIMIT 5
+SELECT c.FirstName, c.LastName, e.FirstName AS rep FROM Customer c JOIN Employee e ON c.SupportRepId = e.EmployeeId WHERE c.CustomerId <= 3 ORDER BY c.CustomerId
+SELECT t.TrackId, t.Name FROM Track t JOIN Album al ON t.AlbumId = al.AlbumId AND al.ArtistId = 1 ORDER BY t.TrackId LIMIT 3
+SELECT COUNT(*) AS n, COUNT(al.AlbumId) AS matched FROM Track t LEFT JOIN Album al ON t.AlbumId = al.AlbumId AND al.AlbumId > 100
+SELECT COUNT(*) AS n FROM Artist ar CROSS JOIN MediaType mt
+SELECT MIN(Name) AS first, MAX(Name) AS last FROM Artist
+SELECT GROUP_CONCAT(DISTINCT MediaTypeId) AS types FROM Track
+SELECT COUNT(*) FROM Track HAVING COUNT(*) > 1
+SELECT il.InvoiceId, SUM(il.UnitPrice * il.Quantity) AS computed, i.Total FROM InvoiceLine il JOIN Invoice i ON i.InvoiceId = il.InvoiceId GROUP BY il.InvoiceId HAVING computed != i.Total ORDER BY il.InvoiceId LIMIT 3
+SELECT i.InvoiceId, i.Total FROM Invoice i JOIN Customer c ON c.CustomerId = i.CustomerId WHERE c.Country = 'Brazil' AND i.Total > 10 ORDER BY i.Total DESC, i.InvoiceId
+SELECT DISTINCT al.ArtistId FROM Album al JOIN Track t ON t.AlbumId = al.AlbumId WHERE t.GenreId = 2 ORDER BY al.ArtistId LIMIT 5
+SELECT ar.Name, al.Title FROM Artist ar JOIN Album al ON ar.ArtistId = al.ArtistId WHERE ar.Name LIKE 'Ant%' ORDER BY al.AlbumId
+SELECT Composer, COUNT(*) AS n FROM Track GROUP BY Composer ORDER BY n DESC, Composer LIMIT 3
+SELECT UnitPrice, COUNT(*) AS n FROM Track GROUP BY UnitPrice ORDER BY UnitPrice
+SELECT t.TrackId, t.Name, g.Name AS genre, mt.Name AS media FROM Track t LEFT JOIN Genre g ON g.GenreId = t.GenreId LEFT JOIN MediaType mt ON mt.MediaTypeId = t.MediaTypeId WHERE t.TrackId BETWEEN 3500 AND 3503 ORDER BY t.TrackId
+SELECT SUM(Total) AS total, BillingCountry FROM Invoice WHERE BillingCountry IN ('USA', 'Canada', 'Nowhere') GROUP BY BillingCountry ORDER BY BillingCountry

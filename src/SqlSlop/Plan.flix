@@ -2,6 +2,11 @@
 /// Binding and planning: resolves the names in a parsed `SELECT` against
 /// the schema and chooses the physical operators `Exec` will run.
 ///
+/// Rows are vectors of slots. A table contributes its columns (the rowid
+/// in its INTEGER PRIMARY KEY column, if any) followed by its rowid; joined
+/// tables are laid out one after another. An aggregate step appends one
+/// slot per aggregate call after the input row.
+///
 pub mod SqlSlop.Plan {
 
     use SqlSlop.Fail
@@ -14,6 +19,7 @@ pub mod SqlSlop.Plan {
     use SqlSlop.Sql.Ast
     use SqlSlop.Sql.Ast.BinOp
     use SqlSlop.Sql.Ast.Expr
+    use SqlSlop.Sql.Ast.JoinKind
     use SqlSlop.Sql.Ast.ResultColumn
     use SqlSlop.Sql.Ast.Select
     use SqlSlop.Sql.Ast.UnOp
@@ -25,16 +31,22 @@ pub mod SqlSlop.Plan {
     pub enum Plan {
         // One row with no columns (SELECT without FROM).
         case Single
-        // Every row of the table: its columns (rowid in the alias slot) then the rowid.
+        // Every row of the table.
         case Scan(Table)
         // The row whose rowid equals the expression, if any.
         case Lookup(Table, BExpr)
         case Filter(Plan, BExpr)
+        // left input, right table, join kind, ON predicate over the combined row,
+        // and optionally an expression over the left row giving the right rowid.
+        case NestedLoop(Plan, Table, JoinKind, Option[BExpr], Option[BExpr])
+        // input, input width, group keys, aggregates; output = representative row ++ aggregate values
+        case Aggregate(Plan, Int32, List[BExpr], List[AggSpec])
         // keys with ascending flags
         case Sort(Plan, List[(BExpr, Bool)])
+        case Project(Plan, List[BExpr])
+        case Distinct(Plan)
         // limit, offset
         case Limit(Plan, Option[BExpr], Option[BExpr])
-        case Project(Plan, List[BExpr])
     }
 
     ///
@@ -54,171 +66,326 @@ pub mod SqlSlop.Plan {
         case Call(String, List[BExpr])
     }
 
+    ///
+    /// An aggregate call: lower-case name, argument (`None` for `count(*)`),
+    /// DISTINCT flag, and the separator expression of `group_concat`.
+    ///
+    pub type alias AggSpec = { name = String, arg = Option[BExpr], distinct = Bool, separator = Option[BExpr] }
+
     pub type alias Query = { plan = Plan, columns = Vector[String] }
 
-    ///
-    /// Columns visible while binding: each has a name and a slot.
-    ///
-    type alias Scope = { tableName = String, asName = Option[String], table = Table, rowidSlot = Int32 }
+    type alias TableScope = { tableName = String, asName = Option[String], table = Table, offset = Int32, rowidSlot = Int32 }
+
+    type alias Scope = { tables = List[TableScope], width = Int32 }
 
     ///
     /// Binds and plans `s` against the schema entries.
     ///
-    pub def plan(s: Select, entries: List[Entry]): Query \ Fail =
-        if (s#distinct) Fail.unsupported("DISTINCT (milestone 6)")
-        else if (not List.isEmpty(s#groupBy) or not Option.isEmpty(s#having)) Fail.unsupported("GROUP BY / HAVING (milestone 6)")
-        else {
-            let scope = match s#source {
-                case None => None
-                case Some((t, Nil)) => Some(bindTable(t, entries))
-                case Some(_) => Fail.unsupported("JOIN (milestone 6)")
+    pub def plan(s: Select, entries: List[Entry]): Query \ Fail = region rc {
+        // FROM: tables and their slot ranges
+        let (scope, firstTable, joinScopes) = match s#source {
+            case None => (emptyScope(), None, Nil)
+            case Some((t, joins)) =>
+                let first = tableScope(t, 0, entries);
+                let (joined, _) = List.foldLeft((acc, j) -> {
+                    let (scopes, off) = acc;
+                    let sc = tableScope(j#table, off, entries);
+                    (List.append(scopes, (j, sc) :: Nil), off + tableWidth(sc#table))
+                }, (Nil, tableWidth(first#table)), joins);
+                let all = first :: List.map(snd, joined);
+                ({ tables = all, width = List.foldLeft((w, sc) -> w + tableWidth(sc#table), 0, all) }, Some(first), joined)
+        };
+        // WHERE, split into conjuncts and placed as early as possible
+        let filter = Option.map(e -> bindExpr(e, scope, None), s#filter);
+        let conjs = Option.map(conjuncts, filter) |> Option.getWithDefault(Nil);
+        let source = match firstTable {
+            case None => Plan.Single
+            case Some(first) =>
+                let w = tableWidth(first#table);
+                let mine = List.filter(c -> maxSlot(c) < w, conjs);
+                let base = match List.findMap(c -> rowidEquality(c, first#rowidSlot, 0), mine) {
+                    case Some(key) => Plan.Lookup(first#table, key)
+                    case None      => Plan.Scan(first#table)
+                };
+                withFilter(base, mine)
+        };
+        let joined = List.foldLeft((acc, js) -> {
+            let (plan0, scopeSoFar) = acc;
+            let (j, sc) = js;
+            let scopeHere = { tables = List.append(scopeSoFar#tables, sc :: Nil), width = scopeSoFar#width + tableWidth(sc#table) };
+            let on = Option.map(e -> bindExpr(e, scopeHere, None), j#on);
+            let off = sc#offset;
+            let mine = List.filter(c -> maxSlot(c) >= off and maxSlot(c) < off + tableWidth(sc#table), conjs);
+            let onConjs = Option.map(conjuncts, on) |> Option.getWithDefault(Nil);
+            let plan1 = match j#kind {
+                case JoinKind.Left =>
+                    let key = List.findMap(c -> rowidEquality(c, sc#rowidSlot, off), onConjs);
+                    withFilter(Plan.NestedLoop(plan0, sc#table, JoinKind.Left, on, key), mine)
+                case kind =>
+                    let all = List.append(onConjs, mine);
+                    let key = List.findMap(c -> rowidEquality(c, sc#rowidSlot, off), all);
+                    Plan.NestedLoop(plan0, sc#table, kind, conjoin(all), key)
             };
-            let (projection, names) = bindResultColumns(s#columns, scope);
-            let filter = Option.map(e -> bindExpr(e, scope), s#filter);
-            let orderBy = List.map(o -> (bindOrderKey(fst(o), scope, s#columns, projection), snd(o)), s#orderBy);
-            let limit = Option.map(e -> bindExpr(e, None), s#limit);
-            let offset = Option.map(e -> bindExpr(e, None), s#offset);
-            let source = match scope {
-                case None => Plan.Single
-                case Some(sc) => match Option.flatMap(e -> rowidEquality(e, sc), filter) {
-                    case Some(key) => Plan.Lookup(sc#table, key)
-                    case None      => Plan.Scan(sc#table)
-                }
-            };
-            let filtered = match filter { case Some(f) => Plan.Filter(source, f) case None => source };
-            let sorted = if (List.isEmpty(orderBy)) filtered else Plan.Sort(filtered, orderBy);
-            let limited = if (Option.isEmpty(limit) and Option.isEmpty(offset)) sorted else Plan.Limit(sorted, limit, offset);
-            { plan = Plan.Project(limited, projection), columns = List.toVector(names) }
-        }
+            (plan1, scopeHere)
+        }, (source, { tables = Option.toList(firstTable), width = Option.map(f -> tableWidth(f#table), firstTable) |> Option.getWithDefault(0) }), joinScopes);
+        let (filtered, _) = joined;
+        // conjuncts that reference no table at all (e.g. WHERE 0) when there is no FROM
+        let filtered1 = match firstTable {
+            case None => withFilter(filtered, conjs)
+            case Some(_) => filtered
+        };
+        // aggregation?
+        let aggMode = not List.isEmpty(s#groupBy) or not Option.isEmpty(s#having)
+            or List.exists(c -> match c { case ResultColumn.Col(e, _, _) => Ast.containsAggregate(e) case _ => false }, s#columns)
+            or List.exists(o -> Ast.containsAggregate(fst(o)), s#orderBy);
+        let aggs = if (aggMode) Some(MutList.empty(rc)) else None;
+        let (projection, names) = bindResultColumns(s#columns, scope, aggs);
+        let aliases = List.zip(s#columns, projection) |> List.filterMap(p -> match fst(p) {
+            case ResultColumn.Col(_, Some(a), _) => Some((String.toLowerCase(a), snd(p)))
+            case _ => None
+        });
+        let aggregated =
+            if (aggMode) {
+                let keys = List.map(e -> bindKey(e, scope, aliases, projection), s#groupBy);
+                let having = Option.map(e -> bindWithAliases(e, scope, aggs, aliases, false), s#having);
+                let specs = match aggs { case Some(l) => List.map(snd, MutList.toList(l)) case None => Nil };
+                let aggPlan = Plan.Aggregate(filtered1, scope#width, keys, specs);
+                match having { case Some(h) => Plan.Filter(aggPlan, h) case None => aggPlan }
+            } else filtered1;
+        let orderBy = List.map(o -> (bindOrderKey(fst(o), scope, aggs, aliases, projection), snd(o)), s#orderBy);
+        // aggregates first seen in ORDER BY must be included in the aggregate step: rebuild specs
+        let aggregated1 = match (aggregated, aggs) {
+            case (Plan.Aggregate(child, w, keys, _), Some(l)) => Plan.Aggregate(child, w, keys, List.map(snd, MutList.toList(l)))
+            case (Plan.Filter(Plan.Aggregate(child, w, keys, _), h), Some(l)) => Plan.Filter(Plan.Aggregate(child, w, keys, List.map(snd, MutList.toList(l))), h)
+            case (p, _) => p
+        };
+        let limit = Option.map(e -> bindExpr(e, emptyScope(), None), s#limit);
+        let offset = Option.map(e -> bindExpr(e, emptyScope(), None), s#offset);
+        let sorted = if (List.isEmpty(orderBy)) aggregated1 else Plan.Sort(aggregated1, orderBy);
+        let projected = Plan.Project(sorted, projection);
+        let distinct = if (s#distinct) Plan.Distinct(projected) else projected;
+        let limited = if (Option.isEmpty(limit) and Option.isEmpty(offset)) distinct else Plan.Limit(distinct, limit, offset);
+        { plan = limited, columns = List.toVector(names) }
+    }
 
-    def bindTable(t: Ast.TableRef, entries: List[Entry]): Scope \ Fail = match Schema.findTable(t#name, entries) {
+    def emptyScope(): Scope = { tables = Nil, width = 0 }
+
+    def tableWidth(t: Table): Int32 = Vector.length(t#columns) + 1
+
+    def tableScope(t: Ast.TableRef, offset: Int32, entries: List[Entry]): TableScope \ Fail = match Schema.findTable(t#name, entries) {
         case None => Fail.fail(SqlError.Runtime("no such table: ${t#name}"))
         case Some(e) =>
             let table = Schema.tableInfo(e);
             let n = Vector.length(table#columns);
-            { tableName = table#name, asName = t#asName, table = table,
-              rowidSlot = Option.getWithDefault(n, table#rowidAlias) }
+            { tableName = table#name, asName = t#asName, table = table, offset = offset,
+              rowidSlot = offset + Option.getWithDefault(n, table#rowidAlias) }
+    }
+
+    def withFilter(p: Plan, conjs: List[BExpr]): Plan = match conjoin(conjs) {
+        case Some(e) => Plan.Filter(p, e)
+        case None    => p
+    }
+
+    def conjoin(conjs: List[BExpr]): Option[BExpr] = match conjs {
+        case Nil => None
+        case c :: rest => Some(List.foldLeft((acc, x) -> BExpr.Binary(BinOp.And, acc, x), c, rest))
+    }
+
+    def conjuncts(e: BExpr): List[BExpr] = match e {
+        case BExpr.Binary(BinOp.And, a, b) => List.append(conjuncts(a), conjuncts(b))
+        case _ => e :: Nil
+    }
+
+    ///
+    /// The highest slot an expression reads, or -1 if it reads none.
+    ///
+    pub def maxSlot(e: BExpr): Int32 = match e {
+        case BExpr.Lit(_)             => -1
+        case BExpr.Col(i, _)          => i
+        case BExpr.Unary(_, a)        => maxSlot(a)
+        case BExpr.Binary(_, a, b)    => Int32.max(maxSlot(a), maxSlot(b))
+        case BExpr.Like(_, a, p, esc) => Int32.max(Int32.max(maxSlot(a), maxSlot(p)), Option.map(maxSlot, esc) |> Option.getWithDefault(-1))
+        case BExpr.In(_, a, xs)       => List.foldLeft((m, x) -> Int32.max(m, maxSlot(x)), maxSlot(a), xs)
+        case BExpr.Between(_, a, l, h) => Int32.max(maxSlot(a), Int32.max(maxSlot(l), maxSlot(h)))
+        case BExpr.Case(b, ws, els)   =>
+            let m0 = Int32.max(Option.map(maxSlot, b) |> Option.getWithDefault(-1), Option.map(maxSlot, els) |> Option.getWithDefault(-1));
+            List.foldLeft((m, w) -> Int32.max(m, Int32.max(maxSlot(fst(w)), maxSlot(snd(w)))), m0, ws)
+        case BExpr.Cast(a, _)         => maxSlot(a)
+        case BExpr.Call(_, args)      => List.foldLeft((m, x) -> Int32.max(m, maxSlot(x)), -1, args)
+    }
+
+    pub def isConstant(e: BExpr): Bool = maxSlot(e) < 0
+
+    ///
+    /// `rowidSlot = e` or `e = rowidSlot` where `e` reads only slots below `limit`.
+    ///
+    def rowidEquality(c: BExpr, rowidSlot: Int32, limit: Int32): Option[BExpr] = match c {
+        case BExpr.Binary(BinOp.Eq, BExpr.Col(slot, _), rhs) if slot == rowidSlot and maxSlot(rhs) < limit => Some(rhs)
+        case BExpr.Binary(BinOp.Eq, lhs, BExpr.Col(slot, _)) if slot == rowidSlot and maxSlot(lhs) < limit => Some(lhs)
+        case _ => None
     }
 
     ///
     /// Expands `*` and binds each result column; returns the expressions and their names.
     ///
-    def bindResultColumns(cols: List[ResultColumn], scope: Option[Scope]): (List[BExpr], List[String]) \ Fail =
+    def bindResultColumns(cols: List[ResultColumn], scope: Scope, aggs: Option[MutList[(String, AggSpec), r]]): (List[BExpr], List[String]) \ {r, Fail} =
         let bound = List.flatMap(c -> match c {
-            case ResultColumn.AllOf(q) => match scope {
-                case None => Fail.fail(SqlError.Runtime("no tables specified"))
-                case Some(sc) =>
-                    if (Option.forAll(name -> matchesTable(name, sc), q))
-                        Vector.toList(Vector.mapWithIndex((i, col) -> (BExpr.Col(i, col#affinity), col#name), sc#table#columns))
-                    else Fail.fail(SqlError.Runtime("no such table: ${Option.getWithDefault("", q)}"))
-            }
-            case ResultColumn.Col(e, Some(a)) => (bindExpr(e, scope), a) :: Nil
-            case ResultColumn.Col(e, None) =>
-                let name = match e {
-                    case Expr.Column(_, n) => match scope {
-                        case Some(sc) => match Schema.columnIndex(n, sc#table) {
-                            case Some(i) => (Vector.get(i, sc#table#columns))#name
-                            case None    => match sc#table#rowidAlias {
-                                case Some(i) if isRowidName(n) => (Vector.get(i, sc#table#columns))#name
-                                case _ => n
-                            }
-                        }
-                        case None => n
-                    }
-                    case _ => Ast.exprToSql(e)
+            case ResultColumn.AllOf(q) =>
+                let tables = match q {
+                    case None => scope#tables
+                    case Some(name) => List.filter(sc -> matchesTable(name, sc), scope#tables)
                 };
-                (bindExpr(e, scope), name) :: Nil
+                if (List.isEmpty(tables)) Fail.fail(SqlError.Runtime(match q { case Some(n) => "no such table: ${n}" case None => "no tables specified" }))
+                else List.flatMap(sc -> Vector.toList(Vector.mapWithIndex((i, col) -> (BExpr.Col(sc#offset + i, col#affinity), col#name), sc#table#columns)), tables)
+            case ResultColumn.Col(e, Some(a), _) => (bindExpr(e, scope, aggs), a) :: Nil
+            case ResultColumn.Col(e, None, text) =>
+                let name = match e {
+                    case Expr.Column(q, n) => match lookupColumn(q, n, scope) {
+                        case Ok((_, _, declared)) => declared
+                        case Err(_)               => text
+                    }
+                    case _ => text
+                };
+                (bindExpr(e, scope, aggs), name) :: Nil
         }, cols);
         (List.map(fst, bound), List.map(snd, bound))
 
     ///
-    /// ORDER BY keys may be a result-column number, a result alias, or any expression over the row.
+    /// Resolves a result-column number or alias; `None` if `e` is neither.
     ///
-    def bindOrderKey(e: Expr, scope: Option[Scope], cols: List[ResultColumn], projection: List[BExpr]): BExpr \ Fail = match e {
+    def resolveAlias(e: Expr, aliases: List[(String, BExpr)], projection: List[BExpr]): Option[BExpr] \ Fail = match e {
         case Expr.Lit(Value.Integer(k)) =>
             let n = List.length(projection);
-            if (k < 1i64 or k > Int32.toInt64(n)) Fail.fail(SqlError.Runtime("ORDER BY term out of range - should be between 1 and ${n}"))
-            else Option.getWithDefault(BExpr.Lit(Value.Null), List.nth(Int64.clampToInt32(min = 0, max = Int32.maxValue(), k) - 1, projection))
+            if (k < 1i64 or k > Int32.toInt64(n)) Fail.fail(SqlError.Runtime("term out of range - should be between 1 and ${n}"))
+            else List.nth(Int64.clampToInt32(min = 0, max = Int32.maxValue(), k) - 1, projection)
         case Expr.Column(None, name) =>
             let lower = String.toLowerCase(name);
-            let aliased = List.zip(cols, projection) |> List.find(p -> match fst(p) {
-                case ResultColumn.Col(_, Some(a)) => String.toLowerCase(a) == lower
-                case _ => false
-            });
-            match aliased {
-                case Some((_, b)) => b
-                case None         => bindExpr(e, scope)
+            List.find(p -> fst(p) == lower, aliases) |> Option.map(snd)
+        case _ => None
+    }
+
+    ///
+    /// GROUP BY terms: column numbers, aliases of non-aggregate result columns, or expressions.
+    ///
+    def bindKey(e: Expr, scope: Scope, aliases: List[(String, BExpr)], projection: List[BExpr]): BExpr \ Fail = match resolveAlias(e, aliases, projection) {
+        case Some(b) => b
+        case None    => bindExpr(e, scope, None)
+    }
+
+    ///
+    /// ORDER BY terms: aliases and column numbers take precedence over columns.
+    ///
+    def bindOrderKey(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], aliases: List[(String, BExpr)], projection: List[BExpr]): BExpr \ {r, Fail} =
+        match resolveAlias(e, aliases, projection) {
+            case Some(b) => b
+            case None    => bindWithAliases(e, scope, aggs, aliases, true)
+        }
+
+    ///
+    /// Binds `e`; unqualified names that are not columns may be result aliases
+    /// (HAVING). With `aliasFirst`, aliases win over columns (ORDER BY).
+    ///
+    def bindWithAliases(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], aliases: List[(String, BExpr)], aliasFirst: Bool): BExpr \ {r, Fail} = match e {
+        case Expr.Column(None, name) =>
+            let found = List.find(p -> fst(p) == String.toLowerCase(name), aliases) |> Option.map(snd);
+            match (found, lookupColumn(None, name, scope)) {
+                case (Some(a), Ok(_))  => if (aliasFirst) a else bindExpr(e, scope, aggs)
+                case (Some(a), Err(_)) => a
+                case (None, _)         => bindExpr(e, scope, aggs)
             }
-        case _ => bindExpr(e, scope)
-    }
-
-    pub def bindExpr(e: Expr, scope: Option[Scope]): BExpr \ Fail = match e {
-        case Expr.Lit(v)              => BExpr.Lit(v)
-        case Expr.Column(q, name)     => bindColumn(q, name, scope)
-        case Expr.Star(_)             => Fail.fail(SqlError.Runtime("* is only allowed as a result column or in count(*)"))
-        case Expr.Unary(op, a)        => BExpr.Unary(op, bindExpr(a, scope))
-        case Expr.Binary(op, a, b)    => BExpr.Binary(op, bindExpr(a, scope), bindExpr(b, scope))
-        case Expr.Like(n, a, p, esc)  => BExpr.Like(n, bindExpr(a, scope), bindExpr(p, scope), Option.map(x -> bindExpr(x, scope), esc))
-        case Expr.In(n, a, xs)        => BExpr.In(n, bindExpr(a, scope), List.map(x -> bindExpr(x, scope), xs))
-        case Expr.Between(n, a, lo, hi) => BExpr.Between(n, bindExpr(a, scope), bindExpr(lo, scope), bindExpr(hi, scope))
+        case Expr.Unary(op, a)        => BExpr.Unary(op, bindWithAliases(a, scope, aggs, aliases, aliasFirst))
+        case Expr.Binary(op, a, b)    => BExpr.Binary(op, bindWithAliases(a, scope, aggs, aliases, aliasFirst), bindWithAliases(b, scope, aggs, aliases, aliasFirst))
+        case Expr.Like(n, a, p, esc)  => BExpr.Like(n, bindWithAliases(a, scope, aggs, aliases, aliasFirst), bindWithAliases(p, scope, aggs, aliases, aliasFirst), Option.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst), esc))
+        case Expr.In(n, a, xs)        => BExpr.In(n, bindWithAliases(a, scope, aggs, aliases, aliasFirst), List.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst), xs))
+        case Expr.Between(n, a, lo, hi) => BExpr.Between(n, bindWithAliases(a, scope, aggs, aliases, aliasFirst), bindWithAliases(lo, scope, aggs, aliases, aliasFirst), bindWithAliases(hi, scope, aggs, aliases, aliasFirst))
         case Expr.Case(base, whens, els) =>
-            BExpr.Case(Option.map(x -> bindExpr(x, scope), base),
-                List.map(w -> (bindExpr(fst(w), scope), bindExpr(snd(w), scope)), whens),
-                Option.map(x -> bindExpr(x, scope), els))
-        case Expr.Cast(a, t)          => BExpr.Cast(bindExpr(a, scope), Schema.affinityOf(Some(t)))
-        case Expr.Call(f, distinct, args) =>
-            if (isAggregate(f)) Fail.unsupported("aggregate function ${f}() (milestone 6)")
-            else if (distinct) Fail.fail(SqlError.Runtime("DISTINCT is not allowed in ${f}()"))
-            else BExpr.Call(f, List.map(x -> bindExpr(x, scope), args))
+            BExpr.Case(Option.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst), base),
+                List.map(w -> (bindWithAliases(fst(w), scope, aggs, aliases, aliasFirst), bindWithAliases(snd(w), scope, aggs, aliases, aliasFirst)), whens),
+                Option.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst), els))
+        case Expr.Cast(a, t)          => BExpr.Cast(bindWithAliases(a, scope, aggs, aliases, aliasFirst), Schema.affinityOf(Some(t)))
+        case _                        => bindExpr(e, scope, aggs)
     }
 
-    def isAggregate(f: String): Bool = List.memberOf(f, "count" :: "sum" :: "total" :: "avg" :: "group_concat" :: Nil)
-        or (false)
+    ///
+    /// Binds an expression. Aggregate calls are allowed only when `aggs` is
+    /// given; each becomes a slot after the input row.
+    ///
+    pub def bindExpr(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]]): BExpr \ {r, Fail} = match e {
+        case Expr.Lit(v)              => BExpr.Lit(v)
+        case Expr.Column(q, name)     => match lookupColumn(q, name, scope) {
+            case Ok((slot, aff, _)) => BExpr.Col(slot, aff)
+            case Err(msg)           => Fail.fail(SqlError.Runtime(msg))
+        }
+        case Expr.Star(_)             => Fail.fail(SqlError.Runtime("* is only allowed as a result column or in count(*)"))
+        case Expr.Unary(op, a)        => BExpr.Unary(op, bindExpr(a, scope, aggs))
+        case Expr.Binary(op, a, b)    => BExpr.Binary(op, bindExpr(a, scope, aggs), bindExpr(b, scope, aggs))
+        case Expr.Like(n, a, p, esc)  => BExpr.Like(n, bindExpr(a, scope, aggs), bindExpr(p, scope, aggs), Option.map(x -> bindExpr(x, scope, aggs), esc))
+        case Expr.In(n, a, xs)        => BExpr.In(n, bindExpr(a, scope, aggs), List.map(x -> bindExpr(x, scope, aggs), xs))
+        case Expr.Between(n, a, lo, hi) => BExpr.Between(n, bindExpr(a, scope, aggs), bindExpr(lo, scope, aggs), bindExpr(hi, scope, aggs))
+        case Expr.Case(base, whens, els) =>
+            BExpr.Case(Option.map(x -> bindExpr(x, scope, aggs), base),
+                List.map(w -> (bindExpr(fst(w), scope, aggs), bindExpr(snd(w), scope, aggs)), whens),
+                Option.map(x -> bindExpr(x, scope, aggs), els))
+        case Expr.Cast(a, t)          => BExpr.Cast(bindExpr(a, scope, aggs), Schema.affinityOf(Some(t)))
+        case Expr.Call(f, distinct, args) =>
+            let lower = String.toLowerCase(f);
+            if (Ast.isAggregateCall(f, args)) match aggs {
+                case None => Fail.fail(SqlError.Runtime("misuse of aggregate function ${f}()"))
+                case Some(list) =>
+                    let key = Ast.exprToSql(e);
+                    let existing = MutList.toList(list) |> List.zipWithIndex |> List.find(p -> fst(snd(p)) == key) |> Option.map(fst);
+                    let index = match existing {
+                        case Some(i) => i
+                        case None =>
+                            // arguments may not contain aggregates themselves
+                            let spec = match (lower, args) {
+                                case ("count", Expr.Star(_) :: Nil) => { name = lower, arg = None, distinct = distinct, separator = None }
+                                case ("group_concat", a :: sep :: Nil) =>
+                                    { name = lower, arg = Some(bindExpr(a, scope, None)), distinct = distinct, separator = Some(bindExpr(sep, scope, None)) }
+                                case (_, a :: Nil) => { name = lower, arg = Some(bindExpr(a, scope, None)), distinct = distinct, separator = None }
+                                case _ => Fail.fail(SqlError.Runtime("wrong number of arguments to function ${f}()"))
+                            };
+                            MutList.push((key, spec), list);
+                            MutList.length(list) - 1
+                    };
+                    BExpr.Col(scope#width + index, Affinity.BlobAffinity)
+            }
+            else if (distinct) Fail.fail(SqlError.Runtime("DISTINCT is not allowed in ${f}()"))
+            else BExpr.Call(lower, List.map(x -> bindExpr(x, scope, aggs), args))
+    }
 
     def isRowidName(name: String): Bool =
         let lower = String.toLowerCase(name);
         lower == "rowid" or lower == "_rowid_" or lower == "oid"
 
-    def matchesTable(name: String, sc: Scope): Bool =
+    def matchesTable(name: String, sc: TableScope): Bool =
         let lower = String.toLowerCase(name);
         String.toLowerCase(sc#tableName) == lower or Option.exists(a -> String.toLowerCase(a) == lower, sc#asName)
 
-    def bindColumn(q: Option[String], name: String, scope: Option[Scope]): BExpr \ Fail = match scope {
-        case None => Fail.fail(SqlError.Runtime("no such column: ${name}"))
-        case Some(sc) =>
-            if (not Option.forAll(t -> matchesTable(t, sc), q)) Fail.fail(SqlError.Runtime("no such column: ${Option.getWithDefault("", q)}.${name}"))
-            else match Schema.columnIndex(name, sc#table) {
-                case Some(i) => BExpr.Col(i, (Vector.get(i, sc#table#columns))#affinity)
-                case None =>
-                    if (isRowidName(name)) BExpr.Col(sc#rowidSlot, Affinity.IntegerAffinity)
-                    else Fail.fail(SqlError.Runtime("no such column: ${name}"))
-            }
-    }
-
     ///
-    /// Finds a `rowid = constant` conjunct in the WHERE clause.
+    /// Finds `q.name` among the tables in scope: slot, affinity and declared name.
     ///
-    def rowidEquality(e: BExpr, sc: Scope): Option[BExpr] = match e {
-        case BExpr.Binary(BinOp.And, a, b) => match rowidEquality(a, sc) {
-            case Some(k) => Some(k)
-            case None    => rowidEquality(b, sc)
+    def lookupColumn(q: Option[String], name: String, scope: Scope): Result[String, (Int32, Affinity, String)] =
+        let candidates = match q {
+            case None => scope#tables
+            case Some(t) => List.filter(sc -> matchesTable(t, sc), scope#tables)
+        };
+        let full = match q { case Some(t) => "${t}.${name}" case None => name };
+        let hits = List.filterMap(sc -> match Schema.columnIndex(name, sc#table) {
+            case Some(i) => Some((sc#offset + i, (Vector.get(i, sc#table#columns))#affinity, (Vector.get(i, sc#table#columns))#name))
+            case None =>
+                if (isRowidName(name)) {
+                    let declared = match sc#table#rowidAlias {
+                        case Some(i) => (Vector.get(i, sc#table#columns))#name
+                        case None    => name
+                    };
+                    Some((sc#rowidSlot, Affinity.IntegerAffinity, declared))
+                } else None
+        }, candidates);
+        match hits {
+            case Nil      => if (Option.isEmpty(q) or not List.isEmpty(candidates)) Err("no such column: ${full}") else Err("no such column: ${full}")
+            case h :: Nil => Ok(h)
+            case _        => Err("ambiguous column name: ${full}")
         }
-        case BExpr.Binary(BinOp.Eq, BExpr.Col(slot, _), rhs) if slot == sc#rowidSlot and isConstant(rhs) => Some(rhs)
-        case BExpr.Binary(BinOp.Eq, lhs, BExpr.Col(slot, _)) if slot == sc#rowidSlot and isConstant(lhs) => Some(lhs)
-        case _ => None
-    }
-
-    pub def isConstant(e: BExpr): Bool = match e {
-        case BExpr.Lit(_)             => true
-        case BExpr.Col(_, _)          => false
-        case BExpr.Unary(_, a)        => isConstant(a)
-        case BExpr.Binary(_, a, b)    => isConstant(a) and isConstant(b)
-        case BExpr.Like(_, a, p, esc) => isConstant(a) and isConstant(p) and Option.forAll(isConstant, esc)
-        case BExpr.In(_, a, xs)       => isConstant(a) and List.forAll(isConstant, xs)
-        case BExpr.Between(_, a, l, h) => isConstant(a) and isConstant(l) and isConstant(h)
-        case BExpr.Case(b, ws, els)   => Option.forAll(isConstant, b) and List.forAll(w -> isConstant(fst(w)) and isConstant(snd(w)), ws) and Option.forAll(isConstant, els)
-        case BExpr.Cast(a, _)         => isConstant(a)
-        case BExpr.Call(_, args)      => List.forAll(isConstant, args)
-    }
 
 }

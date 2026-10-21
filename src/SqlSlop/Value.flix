@@ -3,7 +3,7 @@
 ///
 pub mod SqlSlop.Value {
 
-    pub enum Value with Eq, ToString {
+    pub enum Value with Eq, Order, ToString {
         case Null
         case Integer(Int64)
         case Real(Float64)

@@ -1,6 +1,7 @@
 ///
 /// Executes physical plans. Each operator handles the `Emit[Row]` of its
-/// child and re-emits; blocking operators (Sort) buffer in a region.
+/// child and re-emits; blocking operators (Sort, Aggregate, Distinct, the
+/// right side of a join) buffer in a region.
 ///
 pub mod SqlSlop.Exec {
 
@@ -12,6 +13,7 @@ pub mod SqlSlop.Exec {
     use SqlSlop.Fail.Fail
     use SqlSlop.Pager.Pager
     use SqlSlop.Plan
+    use SqlSlop.Plan.AggSpec
     use SqlSlop.Plan.BExpr
     use SqlSlop.Plan.Plan
     use SqlSlop.Plan.Query
@@ -21,11 +23,26 @@ pub mod SqlSlop.Exec {
     use SqlSlop.Schema.Table
     use SqlSlop.SqlError.SqlError
     use SqlSlop.Sql.Ast.BinOp
+    use SqlSlop.Sql.Ast.JoinKind
     use SqlSlop.Sql.Ast.UnOp
     use SqlSlop.Sql.Parser
     use SqlSlop.Value.Value
 
     pub type alias Row = Vector[Value]
+
+    ///
+    /// Running state of one aggregate within one group.
+    ///
+    enum Acc {
+        case Count(Int64)
+        // None until the first non-NULL value
+        case Sum(Option[Value])
+        case Total(Float64)
+        case Avg(Float64, Int64)
+        case Min(Value)
+        case Max(Value)
+        case Concat(Option[String])
+    }
 
     ///
     /// Parses, plans and runs `sql`; returns the column names and the rows.
@@ -46,12 +63,9 @@ pub mod SqlSlop.Exec {
     pub def execute(p: Plan): Unit \ {Emit[Row], Pager, Fail} = match p {
         case Plan.Single => Emit.emit(Vector#{})
         case Plan.Scan(t) => BTree.forEachRow(t#rootPage, r -> Emit.emit(toRow(t, fst(r), snd(r))))
-        case Plan.Lookup(t, key) => match Eval.applyNumericAffinity(eval(key, Vector#{})) {
-            case Value.Integer(rowid) => match BTree.tableSeek(t#rootPage, rowid) {
-                case Some(payload) => Emit.emit(toRow(t, rowid, payload))
-                case None          => ()
-            }
-            case _ => ()
+        case Plan.Lookup(t, key) => match seekRow(t, eval(key, Vector#{})) {
+            case Some(row) => Emit.emit(row)
+            case None      => ()
         }
         case Plan.Filter(child, pred) =>
             run {
@@ -62,6 +76,72 @@ pub mod SqlSlop.Exec {
                     k()
                 }
             }
+        case Plan.NestedLoop(left, t, kind, on, Some(key)) =>
+            let nulls = Vector.init(_ -> Value.Null, Vector.length(t#columns) + 1);
+            run {
+                execute(left)
+            } with handler Emit {
+                def emit(lrow, k) = {
+                    let matched = match seekRow(t, eval(key, lrow)) {
+                        case None => false
+                        case Some(rrow) =>
+                            let row = Vector.append(lrow, rrow);
+                            if (onHolds(on, row)) { Emit.emit(row); true } else false
+                    };
+                    if (not matched and kind == JoinKind.Left) Emit.emit(Vector.append(lrow, nulls)) else ();
+                    k()
+                }
+            }
+        case Plan.NestedLoop(left, t, kind, on, None) => region rc {
+            let buf = MutList.empty(rc);
+            BTree.forEachRow(t#rootPage, r -> MutList.push(toRow(t, fst(r), snd(r)), buf));
+            let right = MutList.toVector(buf);
+            let nulls = Vector.init(_ -> Value.Null, Vector.length(t#columns) + 1);
+            run {
+                execute(left)
+            } with handler Emit {
+                def emit(lrow, k) = {
+                    let any = Vector.foldLeft((acc, rrow) -> {
+                        let row = Vector.append(lrow, rrow);
+                        if (onHolds(on, row)) { Emit.emit(row); true } else acc
+                    }, false, right);
+                    if (not any and kind == JoinKind.Left) Emit.emit(Vector.append(lrow, nulls)) else ();
+                    k()
+                }
+            }
+        }
+        case Plan.Aggregate(child, width, keys, specs) => region rc {
+            let groups = MutMap.empty(rc);
+            // bare columns come from the first row of the group, or from the
+            // row of the extreme when there is exactly one min()/max()
+            let extreme = match List.filter(sp -> (snd(sp))#name == "min" or (snd(sp))#name == "max", List.zipWithIndex(specs)) {
+                case (i, _) :: Nil => Some(i)
+                case _ => None
+            };
+            run {
+                execute(child)
+            } with handler Emit {
+                def emit(row, k) = {
+                    let key = List.toVector(List.map(e -> Eval.normalizeKey(eval(e, row)), keys));
+                    let (rep, accs) = match MutMap.get(key, groups) {
+                        case Some(g) => g
+                        case None    => (row, List.map(initial, specs) |> List.toVector)
+                    };
+                    let stepped = Vector.mapWithIndex((i, pair) -> step(Option.getWithDefault(countStar(), List.nth(i, specs)), pair, row), accs);
+                    let rep1 = match extreme {
+                        case Some(i) if snd(Vector.get(i, stepped)) => row
+                        case _ => rep
+                    };
+                    MutMap.put(key, (rep1, Vector.map(fst, stepped)), groups);
+                    k()
+                }
+            };
+            let finals = accs -> Vector.map(a -> finish(fst(a)), accs);
+            if (MutMap.isEmpty(groups) and List.isEmpty(keys))
+                Emit.emit(Vector.append(Vector.init(_ -> Value.Null, width), finals(List.map(initial, specs) |> List.toVector)))
+            else
+                MutMap.forEach((_, g) -> Emit.emit(Vector.append(fst(g), finals(snd(g)))), groups)
+        }
         case Plan.Sort(child, keys) => region rc {
             let buf = MutList.empty(rc);
             run {
@@ -71,6 +151,27 @@ pub mod SqlSlop.Exec {
             };
             MutList.sortWith((a, b) -> compareRows(keys, a, b), buf);
             MutList.forEach(row -> Emit.emit(row), buf)
+        }
+        case Plan.Project(child, exprs) =>
+            run {
+                execute(child)
+            } with handler Emit {
+                def emit(row, k) = {
+                    Emit.emit(List.toVector(List.map(e -> eval(e, row), exprs)));
+                    k()
+                }
+            }
+        case Plan.Distinct(child) => region rc {
+            let seen = MutSet.empty(rc);
+            run {
+                execute(child)
+            } with handler Emit {
+                def emit(row, k) = {
+                    let key = Vector.map(Eval.normalizeKey, row);
+                    if (MutSet.memberOf(key, seen)) () else { MutSet.add(key, seen); Emit.emit(row) };
+                    k()
+                }
+            }
         }
         case Plan.Limit(child, limit, offset) => region rc {
             let max = match limit {
@@ -103,20 +204,28 @@ pub mod SqlSlop.Exec {
                 }
             }
         }
-        case Plan.Project(child, exprs) =>
-            run {
-                execute(child)
-            } with handler Emit {
-                def emit(row, k) = {
-                    Emit.emit(List.toVector(List.map(e -> eval(e, row), exprs)));
-                    k()
-                }
-            }
+    }
+
+    def countStar(): AggSpec = { name = "count", arg = None, distinct = false, separator = None }
+
+    def onHolds(on: Option[BExpr], row: Row): Bool \ Fail = match on {
+        case None    => true
+        case Some(e) => Eval.truth(eval(e, row)) == Some(true)
+    }
+
+    ///
+    /// The row of `t` whose rowid is `key`, after numeric affinity.
+    ///
+    def seekRow(t: Table, key: Value): Option[Row] \ {Pager, Fail} = match Eval.applyNumericAffinity(key) {
+        case Value.Integer(rowid) => Option.map(payload -> toRow(t, rowid, payload), BTree.tableSeek(t#rootPage, rowid))
+        case _ => None
     }
 
     ///
     /// Builds a row from a table record: the columns (with the rowid in the
     /// alias column, missing trailing columns as NULL) followed by the rowid.
+    /// SQLite stores an integral REAL as an integer in the record; columns
+    /// with REAL affinity convert it back on read.
     ///
     def toRow(t: Table, rowid: Int64, payload: Vector[Int8]): Row \ Fail =
         let values = Record.decode(payload);
@@ -124,9 +233,103 @@ pub mod SqlSlop.Exec {
         Vector.init(i -> {
             if (i == n) Value.Integer(rowid)
             else if (Some(i) == t#rowidAlias) Value.Integer(rowid)
-            else if (i < Vector.length(values)) Vector.get(i, values)
+            else if (i < Vector.length(values)) {
+                match (Vector.get(i, values), (Vector.get(i, t#columns))#affinity) {
+                    case (Value.Integer(v), Affinity.RealAffinity) => Value.Real(Int64.toFloat64(v))
+                    case (v, _) => v
+                }
+            }
             else Value.Null
         }, n + 1)
+
+    // ---- aggregates ----------------------------------------------------
+
+    def initial(spec: AggSpec): (Acc, Set[Value]) =
+        let acc = match spec#name {
+            case "count"        => Acc.Count(0i64)
+            case "sum"          => Acc.Sum(None)
+            case "total"        => Acc.Total(0.0f64)
+            case "avg"          => Acc.Avg(0.0f64, 0i64)
+            case "min"          => Acc.Min(Value.Null)
+            case "max"          => Acc.Max(Value.Null)
+            case _              => Acc.Concat(None)
+        };
+        (acc, Set.empty())
+
+    ///
+    /// Feeds one input row to an accumulator. Returns the new state, the
+    /// DISTINCT set, and whether a min/max changed its extreme.
+    ///
+    def step(spec: AggSpec, state: (Acc, Set[Value]), row: Row): ((Acc, Set[Value]), Bool) \ Fail =
+        let (acc, seen) = state;
+        match spec#arg {
+            case None => ((Acc.Count(count(acc) + 1i64), seen), false)
+            case Some(argE) =>
+                let v = eval(argE, row);
+                if (v == Value.Null) (state, false)
+                else {
+                    let key = Eval.normalizeKey(v);
+                    if (spec#distinct and Set.memberOf(key, seen)) (state, false)
+                    else {
+                        let seen1 = if (spec#distinct) Set.insert(key, seen) else seen;
+                        let (acc1, changed) = match acc {
+                            case Acc.Count(n)    => (Acc.Count(n + 1i64), false)
+                            case Acc.Sum(None)   => (Acc.Sum(Some(Eval.toNumeric(v))), false)
+                            case Acc.Sum(Some(s)) => (Acc.Sum(Some(sumValues(s, Eval.toNumeric(v)))), false)
+                            case Acc.Total(s)    => (Acc.Total(s + asFloat(v)), false)
+                            case Acc.Avg(s, n)   => (Acc.Avg(s + asFloat(v), n + 1i64), false)
+                            case Acc.Min(cur)    => if (cur == Value.Null or Eval.compare(v, cur) == Comparison.LessThan) (Acc.Min(v), true) else (acc, false)
+                            case Acc.Max(cur)    => if (cur == Value.Null or Eval.compare(v, cur) == Comparison.GreaterThan) (Acc.Max(v), true) else (acc, false)
+                            case Acc.Concat(cur) =>
+                                let text = Option.getWithDefault("", Eval.toText(v));
+                                let sep = match spec#separator {
+                                    case Some(e) => Option.getWithDefault("", Eval.toText(eval(e, row)))
+                                    case None    => ","
+                                };
+                                (Acc.Concat(Some(match cur { case Some(s) => s + sep + text case None => text })), false)
+                        };
+                        ((acc1, seen1), changed)
+                    }
+                }
+        }
+
+    def count(acc: Acc): Int64 = match acc {
+        case Acc.Count(n) => n
+        case _            => 0i64
+    }
+
+    def asFloat(v: Value): Float64 = match Eval.toNumeric(v) {
+        case Value.Integer(i) => Int64.toFloat64(i)
+        case Value.Real(r)    => r
+        case _                => 0.0f64
+    }
+
+    ///
+    /// `sum()` stays an integer while every input is an integer and fails on
+    /// overflow, as SQLite does; a real makes the sum real.
+    ///
+    def sumValues(a: Value, b: Value): Value \ Fail = match (a, b) {
+        case (Value.Integer(_), Value.Integer(_)) => match Eval.add(a, b) {
+            case Value.Integer(s) => Value.Integer(s)
+            case _ => Fail.fail(SqlError.Runtime("integer overflow"))
+        }
+        case _ => Value.Real(asFloat(a) + asFloat(b))
+    }
+
+    def finish(acc: Acc): Value = match acc {
+        case Acc.Count(n)      => Value.Integer(n)
+        case Acc.Sum(None)     => Value.Null
+        case Acc.Sum(Some(s))  => s
+        case Acc.Total(s)      => Value.Real(s)
+        case Acc.Avg(_, 0i64)  => Value.Null
+        case Acc.Avg(s, n)     => Value.Real(s / Int64.toFloat64(n))
+        case Acc.Min(v)        => v
+        case Acc.Max(v)        => v
+        case Acc.Concat(None)  => Value.Null
+        case Acc.Concat(Some(s)) => Value.Text(s)
+    }
+
+    // ---- expressions ---------------------------------------------------
 
     def compareRows(keys: List[(BExpr, Bool)], a: Row, b: Row): Comparison = match keys {
         case Nil => Comparison.EqualTo

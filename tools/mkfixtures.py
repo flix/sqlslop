@@ -89,6 +89,14 @@ def populate_overflow(con):
                     [(i + 1, letters(n)) for i, n in enumerate(OVERFLOW_LENGTHS)])
 
 
+def populate_joins(con):
+    con.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, name TEXT)")
+    con.executemany("INSERT INTO a VALUES (?, ?)", [(1, "one"), (2, "two"), (3, "three")])
+    con.execute("CREATE TABLE b(id INTEGER PRIMARY KEY, a_id INTEGER, v REAL)")
+    con.executemany("INSERT INTO b VALUES (?, ?, ?)",
+                    [(10, 1, 1.5), (11, 1, 2.5), (12, 2, None), (13, 99, 4.0)])
+
+
 LARGE_ROWS = 10000
 LARGE_BLOB = 100000
 
@@ -181,6 +189,7 @@ def main():
     freelist, freelist_info = build(1024, populate_freelist, user_version=-1)
     assert freelist_info["freelist_count"] > 0, "freelist fixture has no free pages"
     overflow, overflow_info = build(512, populate_overflow)
+    joins, joins_info = build(512, populate_joins)
     utf16, utf16_info = build(512, populate_empty, encoding="UTF-16le")
     big, big_info = build(65536, populate_empty, user_version=7)
     assert big_info["page_size"] == 65536
@@ -218,7 +227,7 @@ pub mod Fixtures {{
         case Ok(v)  => v
         case Err(m) => bug!("fixture ${{f#name}}: ${{m}}")
     }}
-{flix_fixture("tiny", tiny, tiny_info, "512-byte pages, one table with five rows covering every storage class.")}{flix_fixture("freelist", freelist, freelist_info, "1024-byte pages, a dropped table leaves pages on the freelist.")}{flix_fixture("overflow", overflow, overflow_info, "512-byte pages, one row whose 1500-byte text spills into overflow pages.")}{flix_fixture("utf16", utf16, utf16_info, "UTF-16le text encoding: must be rejected as unsupported.")}
+{flix_fixture("tiny", tiny, tiny_info, "512-byte pages, one table with five rows covering every storage class.")}{flix_fixture("freelist", freelist, freelist_info, "1024-byte pages, a dropped table leaves pages on the freelist.")}{flix_fixture("overflow", overflow, overflow_info, "512-byte pages, one row whose 1500-byte text spills into overflow pages.")}{flix_fixture("joins", joins, joins_info, "512-byte pages; tables a(id, name) and b(id, a_id, v) for join and aggregate tests: a 3 has no b rows, b 13 points at a missing a.")}{flix_fixture("utf16", utf16, utf16_info, "UTF-16le text encoding: must be rejected as unsupported.")}
     ///
     /// `test/fixtures/pagesize64k.db`: 65536-byte pages (header value 1).
     ///
@@ -288,7 +297,7 @@ pub mod Fixtures {{
     with open(os.path.join(ROOT, "test", "fixtures", "large.db"), "wb") as f:
         f.write(large)
     for name, data, info in [("tiny", tiny, tiny_info), ("freelist", freelist, freelist_info),
-                             ("overflow", overflow, overflow_info), ("utf16", utf16, utf16_info),
+                             ("overflow", overflow, overflow_info), ("joins", joins, joins_info), ("utf16", utf16, utf16_info),
                              ("pagesize64k", big, big_info), ("large", large, large_info)]:
         print(f"{name:12} {len(data):7} bytes  {info}")
 

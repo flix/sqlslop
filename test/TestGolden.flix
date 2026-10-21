@@ -11,11 +11,10 @@ use Util.Json.Json
 pub def goldenPath(): String = "test/golden/chinook.json"
 
 ///
-/// Queries the engine cannot run yet; they stay in the golden file so the
-/// next milestone can switch them on.
+/// Queries the engine cannot run yet; they stay in the golden file so a
+/// later milestone can switch them on.
 ///
-def expectedUnsupported(sql: String): Bool =
-    String.contains(substr = "COUNT(*)", sql)
+def expectedUnsupported(_sql: String): Bool = false
 
 def decodeValue(j: Json): Value = match j {
     case Json.JNull      => Value.Null
@@ -98,7 +97,7 @@ def goldenChinook(): Unit \ {Assert, Fs.FileRead} = match Fs.FileRead.read(golde
               with Fail.toResult;
             match failures {
                 case Err(e) => Assert.fail(SqlError.message(e))
-                case Ok(Nil) => Assert.assertTrue(Vector.length(entries) > 40)
+                case Ok(Nil) => Assert.assertTrue(Vector.length(entries) > 80)
                 case Ok(fs) => Assert.fail("${List.length(fs)} of ${Vector.length(entries)} golden queries differ:\n  " + String.intercalate("\n  ", fs))
             }
         case Ok(_) => Assert.fail("golden json is not an array")

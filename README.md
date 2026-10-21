@@ -15,7 +15,8 @@ milestones.
 | M3 overflow chains, rowid seek, page cache in the CLI | done |
 | M4 SQL lexer/parser for `SELECT` and `CREATE TABLE/INDEX`, column binding (affinity, rowid alias) | done |
 | M5 `Eval` + `Exec`: single-table `SELECT` with `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`, scalar functions; golden tests vs Python | done |
-| M6 `GROUP BY`/`HAVING`, aggregates, `DISTINCT`, joins | next |
+| M6 aggregates, `GROUP BY`/`HAVING`, `DISTINCT`, inner/left/cross nested-loop joins | done |
+| M7 index b-trees: `IndexSeek` for equality and ranges, planner picks them | next |
 
 ## Usage
 
@@ -103,8 +104,10 @@ src/SqlSlop/Sql/Cursor.flix eff Cursor { peek, peekAt, position, advance } for t
 src/SqlSlop/Sql/Parser.flix recursive-descent parser with SQLite's precedence; errors carry positions
 src/SqlSlop/Eval.flix       value semantics: storage-class order, 3-valued logic, affinity, arithmetic
                             with overflow-to-real, %!.15g real formatting, LIKE, scalar functions
-src/SqlSlop/Plan.flix       binder and planner: names -> row slots, rowid = k -> Lookup, else Scan
-src/SqlSlop/Exec.flix       push-based operators over Emit[Row]: Scan, Lookup, Filter, Sort, Limit, Project
+src/SqlSlop/Plan.flix       binder and planner: names -> row slots across joined tables, WHERE pushdown,
+                            rowid = k -> Lookup / keyed NestedLoop, aggregate calls -> slots
+src/SqlSlop/Exec.flix       push-based operators over Emit[Row]: Scan, Lookup, Filter, NestedLoop,
+                            Aggregate, Sort, Project, Distinct, Limit
 tools/golden.py             runs tools/golden_queries.txt through Python's sqlite3 -> test/golden/chinook.json
 src/SqlSlop/Cli.flix        command line
 src/Main.flix               entry point
@@ -133,14 +136,16 @@ java -jar flix.jar check
 java -jar flix.jar test
 ```
 
-The SQL subset that runs so far is single-table `SELECT` with `WHERE`,
-`ORDER BY` (by expression, alias or column number), `LIMIT`/`OFFSET`, the
-full expression grammar below, and the scalar functions `length, upper,
-lower, abs, coalesce, ifnull, nullif, typeof, substr, instr, trim, ltrim,
-rtrim, round, hex, replace, quote, min, max`. `WHERE rowid = k` (or the
-INTEGER PRIMARY KEY column) becomes a b-tree seek. Parsed but not yet
-executed: `DISTINCT`, `GROUP BY`/`HAVING`, aggregates and joins. The full
-grammar:
+The SQL subset that runs: `SELECT [DISTINCT]` over one table or inner,
+left and cross joins, `WHERE`, `GROUP BY`/`HAVING` with `count, sum, total,
+avg, min, max, group_concat` (also `DISTINCT` inside them), `ORDER BY` (by
+expression, alias or column number), `LIMIT`/`OFFSET`, the expression
+grammar below, and the scalar functions `length, upper, lower, abs,
+coalesce, ifnull, nullif, typeof, substr, instr, trim, ltrim, rtrim, round,
+hex, replace, quote, min, max`. `WHERE` conjuncts are pushed to the earliest
+table they can be evaluated at; `rowid = k` on a table (or a join condition
+on the right table's rowid) becomes a b-tree seek, other joins materialise
+the right table once. Subqueries are not supported. The full grammar:
 
 ```
 SELECT [DISTINCT] cols FROM t [AS a] {[LEFT|INNER|CROSS] JOIN u [ON e] | , u}

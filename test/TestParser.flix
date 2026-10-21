@@ -43,9 +43,9 @@ def parserColumnsAndCalls(): Unit \ Assert =
     Assert.assertEq(expected = "t.c", expr("t.c"));
     Assert.assertEq(expected = "\"Track Id\"", expr("[Track Id]"));
     Assert.assertEq(expected = "\"select\".\"from\"", expr("\"select\".\"from\""));
-    Assert.assertEq(expected = "count(*)", expr("COUNT(*)"));
+    Assert.assertEq(expected = "COUNT(*)", expr("COUNT(*)"));  // spelling kept
     Assert.assertEq(expected = "count(DISTINCT x)", expr("count(distinct x)"));
-    Assert.assertEq(expected = "substr(name, 1, (n + 1))", expr("SubStr(name, 1, n+1)"));
+    Assert.assertEq(expected = "SubStr(name, 1, (n + 1))", expr("SubStr(name, 1, n+1)"));
     Assert.assertEq(expected = "random()", expr("random()"))
 
 @Test
