@@ -21,7 +21,8 @@ milestones.
 | M9 derived tables `FROM (SELECT …)`, views, `JOIN … USING`, `NATURAL JOIN` | done |
 | M10 subqueries in expressions: `IN (SELECT …)`, `EXISTS`, scalar, uncorrelated and correlated | done |
 | M11 compound `SELECT` (`UNION [ALL]`, `INTERSECT`, `EXCEPT`), `VALUES`, `RIGHT`/`FULL OUTER JOIN` | done |
-| M12 common table expressions, `WITH RECURSIVE` | next |
+| M12 common table expressions and `WITH RECURSIVE` | done |
+| M13 `GLOB`, collations, `NULLS FIRST/LAST`, more functions, date/time functions | next |
 
 ## Usage
 
@@ -233,10 +234,14 @@ are evaluated once, correlated ones per row, with the inner table reached
 through an index when the correlation allows. The full grammar:
 
 ```
+[WITH [RECURSIVE] name [(cols)] AS (SELECT ...), ...]
 SELECT [DISTINCT] cols FROM src [AS a] {[NATURAL] [LEFT|RIGHT|FULL|INNER|CROSS] JOIN src [ON e | USING (c, ...)] | , src}
 {UNION [ALL] | INTERSECT | EXCEPT} SELECT ...      (ORDER BY / LIMIT apply to the whole)
 VALUES (e, ...), (e, ...)                          (columns column1, column2, ...)
-src: table | view | (SELECT ...) | (VALUES ...)
+src: table | view | cte | (SELECT ...) | (VALUES ...)
+A recursive CTE is `initial-select UNION [ALL] step-select` where the step names
+the CTE; rows are produced breadth-first from a queue. A LIMIT on the body stops
+it; without one, a million rows is an error rather than a hang.
 [WHERE e] [GROUP BY e, ...] [HAVING e] [ORDER BY e [ASC|DESC], ...] [LIMIT n [OFFSET m]]
 e: literals, t.c, unary - + NOT, || * / % + - < <= > >= = != IS [NOT] AND OR,
    IS [NOT] NULL, [NOT] IN (...), [NOT] IN (SELECT ...), [NOT] EXISTS (SELECT ...),

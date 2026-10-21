@@ -180,3 +180,20 @@ SELECT c.Country FROM Customer c WHERE c.CustomerId <= 5 UNION SELECT i.BillingC
 SELECT al.Title, t.Name, g.Name AS genre FROM Album al JOIN Track t ON t.AlbumId = al.AlbumId RIGHT JOIN Genre g ON g.GenreId = t.GenreId WHERE al.AlbumId = 1 ORDER BY t.TrackId
 SELECT g.Name, t.TrackId FROM Album al JOIN Track t ON t.AlbumId = al.AlbumId AND al.ArtistId = 1 RIGHT JOIN Genre g ON g.GenreId = t.GenreId WHERE g.GenreId >= 24 ORDER BY g.GenreId, t.TrackId
 SELECT EmployeeId FROM Employee WHERE ReportsTo IS NULL UNION ALL SELECT EmployeeId FROM Employee WHERE ReportsTo = 1 ORDER BY EmployeeId
+# ---- M12: common table expressions and WITH RECURSIVE
+WITH RECURSIVE tree(id, name, depth, path) AS (SELECT EmployeeId, FirstName, 0, FirstName FROM Employee WHERE ReportsTo IS NULL UNION ALL SELECT e.EmployeeId, e.FirstName, t.depth + 1, t.path || '/' || e.FirstName FROM Employee e JOIN tree t ON e.ReportsTo = t.id) SELECT id, depth, path FROM tree ORDER BY id
+WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 100) SELECT SUM(x) AS total, COUNT(*) AS n FROM n
+WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 5) SELECT x FROM n
+WITH RECURSIVE n(x) AS (SELECT 1 UNION SELECT (x % 3) + 1 FROM n) SELECT x FROM n ORDER BY x
+WITH t AS (SELECT ArtistId FROM Album GROUP BY ArtistId HAVING COUNT(*) > 10) SELECT (SELECT COUNT(*) FROM t) AS n, Name FROM Artist WHERE ArtistId IN (SELECT ArtistId FROM t) ORDER BY Name
+WITH t(a, b) AS (SELECT 1, 2) SELECT * FROM t
+WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3), d AS (SELECT x * 10 AS y FROM c) SELECT y FROM d ORDER BY y
+WITH big AS (SELECT AlbumId, COUNT(*) AS n FROM Track GROUP BY AlbumId HAVING n >= 20) SELECT al.Title, big.n FROM big JOIN Album al ON al.AlbumId = big.AlbumId ORDER BY big.n DESC, al.Title LIMIT 5
+WITH sales AS (SELECT CustomerId, SUM(Total) AS total FROM Invoice GROUP BY CustomerId), top AS (SELECT * FROM sales WHERE total > 45) SELECT c.LastName, top.total FROM top JOIN Customer c ON c.CustomerId = top.CustomerId ORDER BY top.total DESC, c.LastName
+WITH RECURSIVE tree(id, depth) AS (SELECT EmployeeId, 0 FROM Employee WHERE EmployeeId = 2 UNION ALL SELECT e.EmployeeId, t.depth + 1 FROM Employee e JOIN tree t ON e.ReportsTo = t.id) SELECT depth, COUNT(*) AS n, GROUP_CONCAT(id) AS ids FROM tree GROUP BY depth ORDER BY depth
+WITH RECURSIVE chain(id, mgr, hops) AS (SELECT EmployeeId, ReportsTo, 0 FROM Employee WHERE EmployeeId = 8 UNION ALL SELECT e.EmployeeId, e.ReportsTo, c.hops + 1 FROM chain c JOIN Employee e ON e.EmployeeId = c.mgr) SELECT id, hops FROM chain ORDER BY hops
+WITH RECURSIVE fib(a, b, i) AS (SELECT 0, 1, 1 UNION ALL SELECT b, a + b, i + 1 FROM fib WHERE i < 20) SELECT a FROM fib ORDER BY i DESC LIMIT 1
+WITH g AS (SELECT GenreId, Name FROM Genre WHERE Name LIKE '%Rock%') SELECT g.Name, (SELECT COUNT(*) FROM Track t WHERE t.GenreId = g.GenreId) AS n FROM g ORDER BY n DESC, g.Name
+SELECT x FROM (WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x * 2 FROM n WHERE x < 50) SELECT x FROM n) ORDER BY x DESC LIMIT 3
+WITH RECURSIVE dates(d) AS (SELECT 2009 UNION ALL SELECT d + 1 FROM dates WHERE d < 2013) SELECT d, (SELECT COUNT(*) FROM Invoice WHERE InvoiceDate LIKE (d || '%')) AS invoices FROM dates ORDER BY d
+WITH artists AS (SELECT ArtistId, Name FROM Artist WHERE ArtistId <= 3 UNION ALL SELECT ArtistId, Name FROM Artist WHERE ArtistId = 274) SELECT Name FROM artists ORDER BY ArtistId

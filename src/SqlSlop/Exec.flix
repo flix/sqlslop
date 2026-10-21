@@ -346,6 +346,8 @@ pub mod SqlSlop.Exec {
     def relationWidth(rel: Relation): Int32 = match rel {
         case Relation.Base(t)       => Vector.length(t#columns) + 1
         case Relation.Derived(_, w) => w
+        case Relation.Current(_, w) => w
+        case Relation.Recursive(_, _, _, w, _, _) => w
     }
 
     ///
@@ -360,6 +362,10 @@ pub mod SqlSlop.Exec {
             } with handler Emit {
                 def emit(row, k) = { f(row); k() }
             }
+        case (Relation.Current(base, w), _) =>
+            if (Vector.length(env) >= base + w) f(Vector.slice(start = base, end = base + w, env))
+            else Fail.fail(SqlError.Runtime("recursive table referenced outside its step"))
+        case (Relation.Recursive(init, step, distinct, _, base, limit), _) => execRecursive(init, step, distinct, base, limit, env, f)
         case (Relation.Base(t), Access.Full) => BTree.forEachRow(t#rootPage, r -> f(toRow(t, fst(r), snd(r))))
         case (Relation.Base(t), Access.Rowid(key)) => match seekRow(t, eval(key, outer, env)) {
             case Some(row) => f(row)
@@ -386,6 +392,48 @@ pub mod SqlSlop.Exec {
                     }
                 })
             }
+    }
+
+    ///
+    /// Runs a recursive CTE the way SQLite does: the initial query fills a
+    /// queue; each row taken from the front is a result and is handed to
+    /// the step query as the recursive table's only row, whose results join
+    /// the back of the queue. UNION (distinct) drops rows seen before. A
+    /// LIMIT on the recursive SELECT stops it; otherwise `recursionGuard`
+    /// rows is an error.
+    ///
+    def execRecursive(init: Plan, step: Plan, distinct: Bool, base: Int32, limit: Option[Int64], env: Row, f: Row -> Unit \ ef): Unit \ {ef, Pager, Fail} = region rc {
+        let queue = MutDeque.empty(rc);
+        let seen = MutSet.empty(rc);
+        let offer = row -> {
+            if (distinct) {
+                let key = Vector.map(Eval.normalizeKey, row);
+                if (MutSet.memberOf(key, seen)) () else { MutSet.add(key, seen); MutDeque.pushBack(row, queue) }
+            } else MutDeque.pushBack(row, queue)
+        };
+        run {
+            execute(init, env)
+        } with handler Emit {
+            def emit(row, k) = { offer(row); k() }
+        };
+        let cap = Option.getWithDefault(Plan.recursionGuard(), limit);
+        let prefix = Vector.takeLeft(base, env);
+        def loop(count) = match MutDeque.popFront(queue) {
+            case None => ()
+            case Some(row) =>
+                if (count >= cap) {
+                    if (Option.isEmpty(limit)) Fail.fail(SqlError.Runtime("recursive query produced more than ${cap} rows; add a LIMIT to its recursive SELECT")) else ()
+                } else {
+                    f(row);
+                    run {
+                        execute(step, Vector.append(prefix, row))
+                    } with handler Emit {
+                        def emit(r, k) = { offer(r); k() }
+                    };
+                    loop(count + 1i64)
+                }
+        };
+        loop(0i64)
     }
 
     ///

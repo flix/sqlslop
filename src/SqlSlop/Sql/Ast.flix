@@ -98,6 +98,13 @@ pub mod SqlSlop.Sql.Ast {
         case Term(CompoundOp, Select)
     }
 
+    ///
+    /// A common table expression: name, optional column names, body.
+    ///
+    pub enum Cte {
+        case Cte(String, List[String], Select)
+    }
+
     // `usingCols` lists the columns of a USING clause; `natural` marks NATURAL JOIN.
     pub type alias Join = { kind = JoinKind, table = TableRef, on = Option[Expr], usingCols = List[String], natural = Bool }
 
@@ -113,7 +120,11 @@ pub mod SqlSlop.Sql.Ast {
         limit = Option[Expr],
         offset = Option[Expr],
         // set operations with further SELECTs, left to right
-        compounds = List[CompoundTerm]
+        compounds = List[CompoundTerm],
+        // WITH clause: each CTE sees the ones before it
+        ctes = List[Cte],
+        // whether WITH RECURSIVE was written (recursion is detected regardless)
+        withRecursive = Bool
     }
 
     pub type alias ColumnDef = {
@@ -267,7 +278,30 @@ pub mod SqlSlop.Sql.Ast {
                 };
                 " ${word} ${selectToSql(q)}"
         }, s#compounds) |> List.join("");
-        "SELECT ${if (s#distinct) "DISTINCT " else ""}${cols}${source}${filter}${group}${having}${compounds}${order}${limit}${offset}"
+        let ctes = if (List.isEmpty(s#ctes)) "" else
+            "WITH ${if (s#withRecursive) "RECURSIVE " else ""}" + (List.map(c -> match c {
+                case Cte.Cte(name, columns, body) =>
+                    let cs = if (List.isEmpty(columns)) "" else " (${List.map(ident, columns) |> List.join(", ")})";
+                    "${ident(name)}${cs} AS (${selectToSql(body)})"
+            }, s#ctes) |> List.join(", ")) + " ";
+        "${ctes}SELECT ${if (s#distinct) "DISTINCT " else ""}${cols}${source}${filter}${group}${having}${compounds}${order}${limit}${offset}"
+
+    ///
+    /// Returns `true` if a FROM clause of `s`, its derived tables or its
+    /// compound terms names table `name` (ignoring case). Subqueries in
+    /// expressions are not searched.
+    ///
+    pub def referencesTable(s: Select, name: String): Bool =
+        let lower = String.toLowerCase(name);
+        let refTable = t -> match t#source {
+            case TableSource.Named(n)  => String.toLowerCase(n) == lower
+            case TableSource.Derived(q) => referencesTable(q, name)
+        };
+        let inFrom = match s#source {
+            case None => false
+            case Some((t, joins)) => refTable(t) or List.exists(j -> refTable(j#table), joins)
+        };
+        inFrom or List.exists(c -> match c { case CompoundTerm.Term(_, q) => referencesTable(q, name) }, s#compounds)
 
     ///
     /// Prints a CREATE TABLE statement in canonical form (constraints other

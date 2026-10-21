@@ -21,6 +21,7 @@ pub mod SqlSlop.Plan {
     use SqlSlop.Sql.Ast.BinOp
     use SqlSlop.Sql.Ast.CompoundOp
     use SqlSlop.Sql.Ast.CompoundTerm
+    use SqlSlop.Sql.Ast.Cte
     use SqlSlop.Sql.Ast.Expr
     use SqlSlop.Sql.Ast.JoinKind
     use SqlSlop.Sql.Ast.ResultColumn
@@ -63,7 +64,18 @@ pub mod SqlSlop.Plan {
     pub enum Relation {
         case Base(Table)
         case Derived(Plan, Int32)
+        // the current row of a recursive CTE, read from the environment at this base, with this width
+        case Current(Int32, Int32)
+        // a recursive CTE: initial plan, step plan, distinct (UNION rather than UNION ALL),
+        // width, environment base for the step's current row, optional row limit
+        case Recursive(Plan, Plan, Bool, Int32, Int32, Option[Int64])
     }
+
+    ///
+    /// Rows a recursive CTE may produce before the engine gives up, unless
+    /// the recursive SELECT carries its own LIMIT.
+    ///
+    pub def recursionGuard(): Int64 = 1000000i64
 
     ///
     /// How the rows of a table are reached.
@@ -136,32 +148,96 @@ pub mod SqlSlop.Plan {
     /// enclosing queries (outermost first), and the width of the environment
     /// row those enclosing queries form at run time.
     ///
-    type alias Scope = { tables = List[TableScope], width = Int32, outers = List[Level], envWidth = Int32 }
+    type alias Scope = { tables = List[TableScope], width = Int32, outers = List[Level], envWidth = Int32, ctes = List[CteBinding] }
+
+    ///
+    /// A common table expression in scope: its name, columns and relation.
+    ///
+    type alias CteBinding = { name = String, columns = Vector[(String, Affinity)], relation = Relation }
 
     ///
     /// Binds and plans `s` against the schema entries.
     ///
-    pub def plan(s: Select, entries: List[Entry]): Query \ Fail = planIn(s, entries, Nil, 0)
+    pub def plan(s: Select, entries: List[Entry]): Query \ Fail = planIn(s, entries, Nil, 0, Nil)
 
     ///
     /// Plans a query nested in the enclosing levels `outers`, whose rows form
-    /// an environment of `envWidth` slots at run time.
+    /// an environment of `envWidth` slots at run time, with the common table
+    /// expressions `ctes` in scope. The query's own WITH clause is bound
+    /// first, each CTE seeing the ones before it.
     ///
-    def planIn(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32): Query \ Fail =
-        if (List.isEmpty(s#compounds)) planCore(s, entries, outers, envWidth) else planCompound(s, entries, outers, envWidth)
+    def planIn(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32, ctes: List[CteBinding]): Query \ Fail =
+        let withCtes = List.foldLeft((acc, c) -> bindCte(c, entries, outers, envWidth, acc) :: acc, ctes, s#ctes);
+        let bare = { distinct = s#distinct, columns = s#columns, source = s#source, filter = s#filter, groupBy = s#groupBy, having = s#having,
+                     orderBy = s#orderBy, limit = s#limit, offset = s#offset, compounds = s#compounds, ctes = Nil, withRecursive = false };
+        if (List.isEmpty(s#compounds)) planCore(bare, entries, outers, envWidth, withCtes) else planCompound(bare, entries, outers, envWidth, withCtes)
+
+    ///
+    /// Binds one CTE. A body whose last compound term refers to the CTE is
+    /// recursive: the preceding terms form the initial query and the last
+    /// term the step, which sees the CTE as the current queue row.
+    ///
+    def bindCte(c: Cte, entries: List[Entry], outers: List[Level], envWidth: Int32, ctes: List[CteBinding]): CteBinding \ Fail = match c {
+        case Cte.Cte(name, renames, body) =>
+            let lastRefers = match List.last(body#compounds) {
+                case Some(CompoundTerm.Term(_, step)) => Ast.referencesTable(step, name)
+                case None => false
+            };
+            let initialBody = { distinct = body#distinct, columns = body#columns, source = body#source, filter = body#filter,
+                                groupBy = body#groupBy, having = body#having, orderBy = Nil, limit = None, offset = None,
+                                compounds = if (lastRefers) List.take(List.length(body#compounds) - 1, body#compounds) else body#compounds,
+                                ctes = body#ctes, withRecursive = body#withRecursive };
+            if (Ast.referencesTable(initialBody, name)) Fail.fail(SqlError.Runtime("circular reference: ${name}"))
+            else if (not lastRefers) {
+                let q = planIn(body, entries, outers, envWidth, ctes);
+                let columns = cteColumns(name, q, renames);
+                { name = name, columns = columns, relation = Relation.Derived(q#plan, Vector.length(columns)) }
+            } else {
+                if (not List.isEmpty(body#orderBy)) Fail.unsupported("ORDER BY in a recursive common table expression")
+                else {
+                    let (op, stepSel) = match List.last(body#compounds) { case Some(CompoundTerm.Term(o, q)) => (o, q) case None => bug!("unreachable") };
+                    let distinct = match op {
+                        case CompoundOp.Union    => true
+                        case CompoundOp.UnionAll => false
+                        case other => Fail.fail(SqlError.Runtime("recursive common table expression must use UNION or UNION ALL, not ${compoundName(other)}"))
+                    };
+                    let init = planIn(initialBody, entries, outers, envWidth, ctes);
+                    let columns = cteColumns(name, init, renames);
+                    let width = Vector.length(columns);
+                    let current = { name = name, columns = columns, relation = Relation.Current(envWidth, width) };
+                    let step = planIn(stepSel, entries, outers, envWidth, current :: ctes);
+                    if (Vector.length(step#columns) != width)
+                        Fail.fail(SqlError.Runtime("SELECTs to the left and right of ${compoundName(op)} do not have the same number of result columns"))
+                    else {
+                        let limit = match body#limit {
+                            case None => None
+                            case Some(Expr.Lit(Value.Integer(n))) => Some(n)
+                            case Some(_) => Fail.unsupported("a non-constant LIMIT on a recursive common table expression")
+                        };
+                        { name = name, columns = columns, relation = Relation.Recursive(init#plan, step#plan, distinct, width, envWidth, limit) }
+                    }
+                }
+            }
+    }
+
+    def cteColumns(name: String, q: Query, renames: List[String]): Vector[(String, Affinity)] \ Fail =
+        let n = Vector.length(q#columns);
+        if (List.isEmpty(renames)) Vector.zip(q#columns, q#affinities)
+        else if (List.length(renames) == n) Vector.zip(List.toVector(renames), q#affinities)
+        else Fail.fail(SqlError.Runtime("table ${name} has ${n} values for ${List.length(renames)} columns"))
 
     ///
     /// Plans a compound SELECT: each core separately, combined left to
     /// right, then ORDER BY (over the result columns only) and LIMIT.
     ///
-    def planCompound(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32): Query \ Fail =
+    def planCompound(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32, ctes: List[CteBinding]): Query \ Fail =
         let bare = { distinct = s#distinct, columns = s#columns, source = s#source, filter = s#filter, groupBy = s#groupBy,
-                     having = s#having, orderBy = Nil, limit = None, offset = None, compounds = Nil };
-        let first = planCore(bare, entries, outers, envWidth);
+                     having = s#having, orderBy = Nil, limit = None, offset = None, compounds = Nil, ctes = Nil, withRecursive = false };
+        let first = planCore(bare, entries, outers, envWidth, ctes);
         let n = Vector.length(first#columns);
         let combined = List.foldLeft((acc, term) -> match term {
             case CompoundTerm.Term(op, q) =>
-                let right = planIn(q, entries, outers, envWidth);
+                let right = planIn(q, entries, outers, envWidth, ctes);
                 if (Vector.length(right#columns) != n)
                     Fail.fail(SqlError.Runtime("SELECTs to the left and right of ${compoundName(op)} do not have the same number of result columns"))
                 else Plan.Compound(acc, op, right#plan)
@@ -170,7 +246,7 @@ pub mod SqlSlop.Plan {
         let resultScope = {
             tables = ({ tableName = "", asName = None, columns = Vector.zip(first#columns, first#affinities), offset = 0, width = n,
                         rowidSlot = None, indexes = Nil, relation = Relation.Derived(combined, n), hidden = Nil }) :: Nil,
-            width = n, outers = outers, envWidth = envWidth };
+            width = n, outers = outers, envWidth = envWidth, ctes = ctes };
         let projection = Vector.toList(Vector.mapWithIndex((i, aff) -> BExpr.Col(i, aff), first#affinities));
         let aliases = Vector.toList(Vector.mapWithIndex((i, name) -> (String.toLowerCase(name), BExpr.Col(i, Vector.get(i, first#affinities))), first#columns));
         let orderBy = List.map(o -> match resolveAlias(fst(o), aliases, projection) {
@@ -180,7 +256,7 @@ pub mod SqlSlop.Plan {
                 case _ => Fail.fail(SqlError.Runtime("ORDER BY term does not match any column in the result set"))
             }
         }, s#orderBy);
-        let noScope = { tables = Nil, width = 0, outers = outers, envWidth = envWidth };
+        let noScope = { tables = Nil, width = 0, outers = outers, envWidth = envWidth, ctes = ctes };
         let limit = Option.map(e -> bindExpr(e, noScope, None, entries), s#limit);
         let offset = Option.map(e -> bindExpr(e, noScope, None, entries), s#offset);
         let sorted = if (List.isEmpty(orderBy)) combined else Plan.Sort(combined, orderBy);
@@ -197,16 +273,16 @@ pub mod SqlSlop.Plan {
     ///
     /// Plans one SELECT core (no set operations).
     ///
-    def planCore(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32): Query \ Fail = region rc {
+    def planCore(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32, ctes: List[CteBinding]): Query \ Fail = region rc {
         // FROM: tables and their slot ranges
-        let scopeOf = (tables, width) -> { tables = tables, width = width, outers = outers, envWidth = envWidth };
+        let scopeOf = (tables, width) -> { tables = tables, width = width, outers = outers, envWidth = envWidth, ctes = ctes };
         let (scope, firstTable, joinScopes) = match s#source {
             case None => (scopeOf(Nil, 0), None, Nil)
             case Some((t, joins)) =>
-                let first = tableScope(t, 0, entries);
+                let first = tableScope(t, 0, entries, ctes);
                 let (joined, _) = List.foldLeft((acc, j) -> {
                     let (scopes, soFar) = acc;
-                    let sc0 = tableScope(j#table, soFar#width, entries);
+                    let sc0 = tableScope(j#table, soFar#width, entries, ctes);
                     // columns shared through USING / NATURAL are hidden on the right side
                     let shared =
                         if (j#natural) Vector.toList(Vector.map(fst, sc0#columns)) |> List.filter(n -> not Option.isEmpty(findLeftmost(n, soFar)))
@@ -322,9 +398,13 @@ pub mod SqlSlop.Plan {
     /// Builds the scope of one FROM item: a base table, a view (planned like
     /// a derived table), or a parenthesised SELECT.
     ///
-    def tableScope(t: Ast.TableRef, offset: Int32, entries: List[Entry]): TableScope \ Fail = match t#source {
-        case TableSource.Derived(q) => derivedScope("", t#asName, plan(q, entries), Nil, offset)
-        case TableSource.Named(name) => match Schema.findTable(name, entries) {
+    def tableScope(t: Ast.TableRef, offset: Int32, entries: List[Entry], ctes: List[CteBinding]): TableScope \ Fail = match t#source {
+        case TableSource.Derived(q) => derivedScope("", t#asName, planIn(q, entries, Nil, 0, ctes), Nil, offset)
+        case TableSource.Named(name) => match List.find(c -> String.toLowerCase(c#name) == String.toLowerCase(name), ctes) {
+            case Some(c) =>
+                { tableName = c#name, asName = t#asName, columns = c#columns, offset = offset, width = Vector.length(c#columns),
+                  rowidSlot = None, indexes = Nil, relation = c#relation, hidden = Nil }
+            case None => match Schema.findTable(name, entries) {
             case None => Fail.fail(SqlError.Runtime("no such table: ${name}"))
             case Some(e) =>
                 if (e#kind == "view") {
@@ -337,6 +417,7 @@ pub mod SqlSlop.Plan {
                       offset = offset, width = n + 1, rowidSlot = Some(offset + Option.getWithDefault(n, table#rowidAlias)),
                       indexes = Schema.usableIndexes(table#name, entries), relation = Relation.Base(table), hidden = Nil }
                 }
+            }
         }
     }
 
@@ -444,6 +525,8 @@ pub mod SqlSlop.Plan {
             match p {
                 case Plan.Single => "${pad}SINGLE ROW" :: Nil
                 case Plan.Scan(Relation.Derived(sub, _), _) => List.append(lines(sub, depth + 1), "${pad}SCAN SUBQUERY" :: Nil)
+                case Plan.Scan(Relation.Recursive(i, st, _, _, _, _), _) =>
+                    List.append(lines(i, depth + 1), List.append(lines(st, depth + 1), "${pad}SCAN RECURSIVE CTE" :: Nil))
                 case Plan.Scan(rel, a) => "${pad}${describeAccess(rel, a)}" :: Nil
                 case Plan.Filter(c, _) => List.append(lines(c, depth + 1), "${pad}FILTER" :: Nil)
                 case Plan.NestedLoop(c, Relation.Derived(sub, _), kind, _, _) =>
@@ -476,6 +559,8 @@ pub mod SqlSlop.Plan {
 
     def describeAccess(rel: Relation, a: Access): String = match (rel, a) {
         case (Relation.Derived(_, _), _) => "SCAN SUBQUERY"
+        case (Relation.Current(_, _), _) => "SCAN CTE ROW"
+        case (Relation.Recursive(_, _, _, _, _, _), _) => "SCAN RECURSIVE CTE"
         case (Relation.Base(t), Access.Full) => "SCAN ${t#name}"
         case (Relation.Base(t), Access.Rowid(_)) => "SEARCH ${t#name} USING INTEGER PRIMARY KEY (rowid=?)"
         case (Relation.Base(t), Access.IndexRange(ix, eqs, lo, hi)) =>
@@ -608,7 +693,8 @@ pub mod SqlSlop.Plan {
     pub def mapExprs(p: Plan, f: BExpr -> BExpr \ ef): Plan \ ef =
         let rel = r -> match r {
             case Relation.Derived(sub, w) => Relation.Derived(mapExprs(sub, f), w)
-            case base => base
+            case Relation.Recursive(i, st, d, w, b, l) => Relation.Recursive(mapExprs(i, f), mapExprs(st, f), d, w, b, l)
+            case other => other
         };
         let acc = a -> match a {
             case Access.Full => Access.Full
@@ -825,7 +911,7 @@ pub mod SqlSlop.Plan {
     /// innermost enclosing level, its row appended to the environment.
     ///
     def subquery(q: Select, scope: Scope, entries: List[Entry]): Query \ Fail =
-        planIn(q, entries, List.append(scope#outers, ({ tables = scope#tables, base = scope#envWidth }) :: Nil), scope#envWidth + scope#width)
+        planIn(q, entries, List.append(scope#outers, ({ tables = scope#tables, base = scope#envWidth }) :: Nil), scope#envWidth + scope#width, scope#ctes)
 
     def isRowidName(name: String): Bool =
         let lower = String.toLowerCase(name);

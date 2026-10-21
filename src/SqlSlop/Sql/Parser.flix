@@ -11,6 +11,7 @@ pub mod SqlSlop.Sql.Parser {
     use SqlSlop.SqlError.SqlError
     use SqlSlop.Sql.Ast.BinOp
     use SqlSlop.Sql.Ast.ColumnDef
+    use SqlSlop.Sql.Ast.Cte
     use SqlSlop.Sql.Ast.CompoundOp
     use SqlSlop.Sql.Ast.CompoundTerm
     use SqlSlop.Sql.Ast.CreateIndex
@@ -116,7 +117,7 @@ pub mod SqlSlop.Sql.Parser {
     // ---- statements ----------------------------------------------------
 
     def statement(): Stmt \ {Cursor, Fail} =
-        if (peekIs("SELECT") or peekIs("VALUES")) Stmt.Select(selectStmt())
+        if (peekIs("SELECT") or peekIs("VALUES") or peekIs("WITH")) Stmt.Select(selectStmt())
         else if (peekIs("CREATE")) create()
         else failHere("expected SELECT or CREATE, found ${Token.describe(Cursor.peek())}")
 
@@ -125,6 +126,11 @@ pub mod SqlSlop.Sql.Parser {
     /// ORDER BY and LIMIT that apply to the whole.
     ///
     def selectStmt(): Select \ {Cursor, Fail} =
+        let (withRecursive, ctes) =
+            if (accept("WITH")) {
+                let r = accept("RECURSIVE");
+                (r, commaList(cte))
+            } else (false, Nil);
         let (first, firstTerms) = selectCore();
         def more(acc) = {
             let op =
@@ -150,7 +156,19 @@ pub mod SqlSlop.Sql.Parser {
                 else (Some(firstE), None)
             } else (None, None);
         { distinct = first#distinct, columns = first#columns, source = first#source, filter = first#filter, groupBy = first#groupBy,
-          having = first#having, orderBy = orderBy, limit = limit, offset = offset, compounds = terms }
+          having = first#having, orderBy = orderBy, limit = limit, offset = offset, compounds = terms, ctes = ctes, withRecursive = withRecursive }
+
+    ///
+    /// `name [(cols)] AS (select)`
+    ///
+    def cte(): Cte \ {Cursor, Fail} =
+        let name = identifier();
+        let columns = if (acceptSym("(")) { let cs = commaList(identifier); expectSym(")"); cs } else Nil;
+        expect("AS");
+        expectSym("(");
+        let body = selectStmt();
+        expectSym(")");
+        Cte.Cte(name, columns, body)
 
     ///
     /// One SELECT core (no ORDER BY / LIMIT), or a VALUES list desugared to
@@ -171,7 +189,7 @@ pub mod SqlSlop.Sql.Parser {
                 else {
                     let cols = List.mapWithIndex((i, e) -> ResultColumn.Col(e, Some("column${i + 1}"), Ast.exprToSql(e)), es);
                     { distinct = false, columns = cols, source = None, filter = None, groupBy = Nil, having = None,
-                      orderBy = Nil, limit = None, offset = None, compounds = Nil }
+                      orderBy = Nil, limit = None, offset = None, compounds = Nil, ctes = Nil, withRecursive = false }
                 }
             };
             match rows {
@@ -188,7 +206,7 @@ pub mod SqlSlop.Sql.Parser {
             let groupBy = if (accept("GROUP")) { expect("BY"); commaList(expr) } else Nil;
             let having = if (accept("HAVING")) Some(expr()) else None;
             ({ distinct = distinct, columns = columns, source = source, filter = filter, groupBy = groupBy,
-               having = having, orderBy = Nil, limit = None, offset = None, compounds = Nil }, Nil)
+               having = having, orderBy = Nil, limit = None, offset = None, compounds = Nil, ctes = Nil, withRecursive = false }, Nil)
         }
 
     def resultColumn(): ResultColumn \ {Cursor, Fail} =
@@ -215,7 +233,7 @@ pub mod SqlSlop.Sql.Parser {
     def tableRef(): TableRef \ {Cursor, Fail} =
         let source =
             if (acceptSym("(")) {
-                if (peekIs("SELECT") or peekIs("VALUES")) {
+                if (peekIs("SELECT") or peekIs("VALUES") or peekIs("WITH")) {
                     let q = selectStmt();
                     expectSym(")");
                     TableSource.Derived(q)

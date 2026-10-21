@@ -97,6 +97,15 @@ def parserJoins(): Unit \ Assert =
     Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from a join b on a.id = b.id using (id)")))
 
 @Test
+def parserCtes(): Unit \ Assert =
+    Assert.assertEq(expected = "WITH t AS (SELECT 1 AS x) SELECT x FROM t", stmt("with t as (select 1 as x) select x from t"));
+    Assert.assertEq(expected = "WITH RECURSIVE n (x) AS (SELECT 1 UNION ALL SELECT (x + 1) FROM n WHERE (x < 5)) SELECT x FROM n ORDER BY x ASC",
+        stmt("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5) SELECT x FROM n ORDER BY x"));
+    Assert.assertEq(expected = "WITH a AS (SELECT 1), b AS (SELECT * FROM a) SELECT * FROM b", stmt("with a as (select 1), b as (select * from a) select * from b"));
+    Assert.assertEq(expected = "SELECT * FROM (WITH t AS (SELECT 2) SELECT * FROM t) AS d", stmt("select * from (with t as (select 2) select * from t) d"));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("with t select 1")))
+
+@Test
 def parserCompoundsAndValues(): Unit \ Assert =
     Assert.assertEq(expected = "SELECT 1 UNION ALL SELECT 2 EXCEPT SELECT 3 ORDER BY 1 ASC LIMIT 5", stmt("select 1 union all select 2 except select 3 order by 1 limit 5"));
     Assert.assertEq(expected = "SELECT a FROM t INTERSECT SELECT b FROM u WHERE (b > 1)", stmt("select a from t intersect select b from u where b > 1"));
