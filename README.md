@@ -11,7 +11,8 @@ milestones.
 |---|---|
 | M0 `Bytes` decoders, fixture generator | done |
 | M1 `Header`, `Pager` effect and handlers, `sqlslop info` | done |
-| M2 records, table b-tree scan, `sqlite_schema` | next |
+| M2 `Record`, table b-tree scan (leaf and interior pages), `sqlite_schema`, `tables`/`schema` commands | done |
+| M3 overflow chains, rowid seek, page cache in the CLI | next |
 
 ## Usage
 
@@ -40,10 +41,29 @@ default cache size   0
 written by sqlite    3.36.0
 ```
 
-`sqlslop --help` and `sqlslop --version` are the only other commands so far.
+```
+java -jar flix.jar run -- tables test/fixtures/Chinook_Sqlite.sqlite   # one table name per line, sorted
+java -jar flix.jar run -- schema test/fixtures/Chinook_Sqlite.sqlite   # every CREATE statement
+java -jar flix.jar run -- schema test/fixtures/Chinook_Sqlite.sqlite Album
+```
+
+```
+CREATE TABLE [Album]
+(
+    [AlbumId] INTEGER  NOT NULL,
+    [Title] NVARCHAR(160)  NOT NULL,
+    [ArtistId] INTEGER  NOT NULL,
+    CONSTRAINT [PK_Album] PRIMARY KEY  ([AlbumId]),
+    FOREIGN KEY ([ArtistId]) REFERENCES [Artist] ([ArtistId])
+		ON DELETE NO ACTION ON UPDATE NO ACTION
+);
+CREATE INDEX [IFK_AlbumArtistId] ON [Album] ([ArtistId]);
+```
+
 Exit status is 1 when the database cannot be opened and 2 for bad arguments.
 Only UTF-8 databases are accepted; UTF-16 files are rejected with a clear
-error.
+error. Rows whose payload spills into overflow pages are reported as
+unsupported until milestone 3.
 
 ## Layout
 
@@ -55,6 +75,11 @@ src/SqlSlop/Bytes.flix      big-endian ints, SQLite varints, IEEE 754 binary64 (
 src/SqlSlop/Header.flix     the 100-byte database header
 src/SqlSlop/Pager.flix      eff Pager { header(), page(n) }; runWithBytes, runWithFileRead,
                             withCache and withCounting middleware
+src/SqlSlop/Value.flix      Value enum: Null | Integer | Real | Text | Blob
+src/SqlSlop/Emit.flix       eff Emit[t] { emit(x) } with collect/count handlers
+src/SqlSlop/Record.flix     record format (serial types) -> Vector[Value]
+src/SqlSlop/BTree.flix      page headers, cells, tableScan(root) emitting (rowid, payload)
+src/SqlSlop/Schema.flix     sqlite_schema entries: kind, name, tbl_name, rootpage, sql
 src/SqlSlop/Cli.flix        command line
 src/Main.flix               entry point
 tools/mkfixtures.py         generates test/Fixtures.flix and test/fixtures/pagesize64k.db
@@ -86,7 +111,9 @@ Three kinds of tests:
 
 - Hermetic unit tests over hex-embedded databases from `tools/mkfixtures.py`
   (Python's built-in `sqlite3`), which also records the `PRAGMA` values the
-  Flix code must reproduce, plus IEEE 754 and varint vectors.
+  Flix code must reproduce, plus IEEE 754 and varint vectors. The `tiny`
+  fixture's five rows cover every storage class; `overflow` has a row that
+  needs overflow pages; `freelist` has a dropped table.
 - Files under `test/fixtures/` read through `FileRead`
   (`pagesize64k.db` for 65536-byte pages).
 - The unmodified Chinook database (`test/fixtures/Chinook_Sqlite.sqlite`,

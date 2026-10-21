@@ -63,3 +63,83 @@ def chinookPage1IsTableLeafOrInterior(): Unit \ {Assert, Fs.FileRead} =
         case Ok(t)  => Assert.assertTrue(t == 0x0d or t == 0x05)
         case Err(e) => Assert.fail(SqlError.message(e))
     }
+
+@Test
+def chinookSchemaPage1IsInterior(): Unit \ {Assert, Fs.FileRead} =
+    let result = run {
+        let h = SqlSlop.BTree.parsePageHeader(1, Pager.page(1));
+        (h#pageType, h#cellCount, h#rightmostChild)
+    } with Pager.runWithFileRead(chinookPath())
+      with Fail.toResult;
+    Assert.assertEq(expected = Ok((SqlSlop.BTree.PageType.TableInterior, 7, 419)), result)
+
+///
+/// 22 entries: 11 tables, 10 named `IFK_*` indexes and one autoindex whose
+/// `sql` is NULL.
+///
+@Test
+def chinookSchemaListing(): Unit \ {Assert, Fs.FileRead} =
+    let result = run {
+        SqlSlop.Schema.load()
+    } with Pager.runWithFileRead(chinookPath())
+      with Fail.toResult;
+    match result {
+        case Err(e) => Assert.fail(SqlError.message(e))
+        case Ok(entries) =>
+            Assert.assertEq(expected = 22, List.length(entries));
+            let tables = SqlSlop.Schema.tables(entries) |> List.map(e -> e#name) |> List.sort;
+            Assert.assertEq(expected =
+                "Album" :: "Artist" :: "Customer" :: "Employee" :: "Genre" :: "Invoice" :: "InvoiceLine" ::
+                "MediaType" :: "Playlist" :: "PlaylistTrack" :: "Track" :: Nil, tables);
+            let indexes = SqlSlop.Schema.indexes(entries);
+            Assert.assertEq(expected = 11, List.length(indexes));
+            Assert.assertEq(expected = 10, List.length(List.filter(e -> String.startsWith(prefix = "IFK_", e#name), indexes)));
+            match List.find(e -> e#name == "sqlite_autoindex_PlaylistTrack_1", indexes) {
+                case None    => Assert.fail("autoindex missing")
+                case Some(a) =>
+                    Assert.assertEq(expected = "PlaylistTrack", a#tblName);
+                    Assert.assertEq(expected = 406, a#rootPage);
+                    Assert.assertEq(expected = None, a#sql)
+            };
+            match SqlSlop.Schema.findTable("track", entries) {
+                case None    => Assert.fail("Track missing")
+                case Some(t) =>
+                    Assert.assertEq(expected = 409, t#rootPage);
+                    Assert.assertTrue(Option.exists(s -> String.startsWith(prefix = "CREATE TABLE [Track]", s), t#sql))
+            }
+    }
+
+///
+/// Full scans through interior pages return the documented row counts.
+///
+@Test
+def chinookTableRowCounts(): Unit \ {Assert, Fs.FileRead} =
+    let result = run {
+        let entries = SqlSlop.Schema.load();
+        let count = name -> match SqlSlop.Schema.findTable(name, entries) {
+            case Some(t) => SqlSlop.Emit.count(() -> SqlSlop.BTree.tableScan(t#rootPage))
+            case None    => -1
+        };
+        (count("Album"), count("Artist"), count("Customer"), count("Employee"), count("Genre"), count("Invoice"),
+         count("InvoiceLine"), count("MediaType"), count("Playlist"), count("PlaylistTrack"), count("Track"))
+    } with Pager.runWithFileRead(chinookPath())
+      with Fail.toResult;
+    Assert.assertEq(expected = Ok((347, 275, 59, 8, 25, 412, 2240, 5, 18, 8715, 3503)), result)
+
+///
+/// Rows decode into the expected storage classes: Track 3503's record has
+/// a REAL unit price and the schema's rowid-alias column is NULL.
+///
+@Test
+def chinookTrackRecords(): Unit \ {Assert, Fs.FileRead} =
+    let result = run {
+        let rows = SqlSlop.Emit.collect(() -> SqlSlop.BTree.tableScan(409));
+        let decoded = List.map(row -> { let (rowid, payload) = row; (rowid, SqlSlop.Record.decode(payload)) }, rows);
+        let nullComposers = List.length(List.filter(r -> Vector.get(5, snd(r)) == SqlSlop.Value.Value.Null, decoded));
+        let last = List.last(decoded);
+        (nullComposers, Option.map(fst, last), Option.map(r -> Vector.get(0, snd(r)), last),
+         Option.map(r -> Vector.get(8, snd(r)), last), Option.map(r -> Vector.length(snd(r)), last))
+    } with Pager.runWithFileRead(chinookPath())
+      with Fail.toResult;
+    Assert.assertEq(expected = Ok((978, Some(3503i64), Some(SqlSlop.Value.Value.Null),
+        Some(SqlSlop.Value.Value.Real(0.99f64)), Some(9))), result)

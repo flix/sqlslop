@@ -2,7 +2,9 @@
 /// The `sqlslop` command line.
 ///
 /// ```
-/// sqlslop info <db>      print the database header
+/// sqlslop info <db>            print the database header
+/// sqlslop tables <db>          list the tables
+/// sqlslop schema <db> [name]   print CREATE statements
 /// sqlslop --version
 /// sqlslop --help
 /// ```
@@ -16,13 +18,18 @@ pub mod SqlSlop.Cli {
     use SqlSlop.Header
     use SqlSlop.Header.Header
     use SqlSlop.Pager
+    use SqlSlop.Schema
     use SqlSlop.SqlError
+    use SqlSlop.SqlError.SqlError
 
     ///
     /// Runs the command line given by `args` (without the program name).
     ///
     pub def main(args: List[String]): Unit \ {Console, Exit, FileRead} = match args {
         case "info" :: path :: Nil => info(path)
+        case "tables" :: path :: Nil => tables(path)
+        case "schema" :: path :: Nil => schema(path, None)
+        case "schema" :: path :: name :: Nil => schema(path, Some(name))
         case "--version" :: Nil    => Console.println("sqlslop ${SqlSlop.version()}")
         case "--help" :: Nil       => Console.println(usage())
         case "-h" :: Nil           => Console.println(usage())
@@ -38,7 +45,9 @@ pub mod SqlSlop.Cli {
     ///
     pub def usage(): String =
         String.unlines(
-            "usage: sqlslop info <db>      print the database header" ::
+            "usage: sqlslop info <db>            print the database header" ::
+            "       sqlslop tables <db>          list the tables" ::
+            "       sqlslop schema <db> [name]   print the CREATE statements, or those of one table" ::
             "       sqlslop --version" ::
             "       sqlslop --help" :: Nil)
 
@@ -53,10 +62,56 @@ pub mod SqlSlop.Cli {
           with Fail.toResult;
         match result {
             case Ok(h)  => Console.print(formatInfo(path, h))
-            case Err(e) =>
-                Console.eprintln("sqlslop: ${path}: ${SqlError.message(e)}");
-                Exit.exit(1)
+            case Err(e) => fatal(path, e)
         }
+
+    ///
+    /// Prints the table names, one per line, sorted.
+    ///
+    def tables(path: String): Unit \ {Console, Exit, FileRead} =
+        let result = run {
+            Schema.load()
+        } with Pager.runWithFileRead(path)
+          with Fail.toResult;
+        match result {
+            case Ok(entries) =>
+                Schema.tables(entries)
+                    |> List.map(e -> e#name)
+                    |> List.sort
+                    |> List.forEach(name -> Console.println(name))
+            case Err(e) => fatal(path, e)
+        }
+
+    ///
+    /// Prints the CREATE statements of every entry, or of the table `name`
+    /// and its indexes.
+    ///
+    def schema(path: String, name: Option[String]): Unit \ {Console, Exit, FileRead} =
+        let result = run {
+            Schema.load()
+        } with Pager.runWithFileRead(path)
+          with Fail.toResult;
+        match result {
+            case Err(e) => fatal(path, e)
+            case Ok(entries) => match name {
+                case None => printSql(entries)
+                case Some(n) => match Schema.findTable(n, entries) {
+                    case None    => fatal(path, SqlError.Runtime("no such table: ${n}"))
+                    case Some(t) =>
+                        printSql(List.filter(e -> String.toLowerCase(e#tblName) == String.toLowerCase(t#name), entries))
+                }
+            }
+        }
+
+    def printSql(entries: List[Schema.Entry]): Unit \ Console =
+        List.forEach(e -> match e#sql {
+            case Some(sql) => Console.println("${sql};")
+            case None      => ()
+        }, entries)
+
+    def fatal(path: String, e: SqlError): Unit \ {Console, Exit} =
+        Console.eprintln("sqlslop: ${path}: ${SqlError.message(e)}");
+        Exit.exit(1)
 
     ///
     /// Renders the header fields as aligned `name: value` lines.

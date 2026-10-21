@@ -138,3 +138,16 @@ def bytesSliceStr(): Unit \ Assert =
     let v = hexBytes("00" + "53514c69746520666f726d6174203300");
     Assert.assertEq(expected = "SQLite format 3", Bytes.sliceStr(1, 15, v));
     Assert.assertEq(expected = Vector#{0i8, 83i8}, Bytes.slice(0, 2, v))
+
+@Test
+def bytesSignedWidths(): Unit \ Assert =
+    Assert.assertEq(expected = -1i64, Bytes.i16be(0, hexBytes("ffff")));
+    Assert.assertEq(expected = 32767i64, Bytes.i16be(0, hexBytes("7fff")));
+    Assert.assertEq(expected = -32768i64, Bytes.i16be(0, hexBytes("8000")));
+    Assert.assertEq(expected = -129i64, Bytes.i16be(0, hexBytes("ff7f")));
+    Assert.assertEq(expected = 8388607i64, Bytes.i24be(0, hexBytes("7fffff")));
+    Assert.assertEq(expected = -8388608i64, Bytes.i24be(0, hexBytes("800000")));
+    Assert.assertEq(expected = 65536i64, Bytes.i24be(0, hexBytes("010000")));
+    Assert.assertEq(expected = 140737488355327i64, Bytes.i48be(0, hexBytes("7fffffffffff")));
+    Assert.assertEq(expected = -140737488355328i64, Bytes.i48be(0, hexBytes("800000000000")));
+    Assert.assertEq(expected = -2i64, Bytes.i48be(1, hexBytes("00fffffffffffe")))

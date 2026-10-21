@@ -66,6 +66,11 @@ def populate_freelist(con):
     con.execute("DROP TABLE gone")
 
 
+def populate_overflow(con):
+    con.execute("CREATE TABLE big(id INTEGER PRIMARY KEY, body TEXT)")
+    con.execute("INSERT INTO big VALUES (1, ?)", ("x" * 1500,))
+
+
 def populate_empty(con):
     con.execute("CREATE TABLE t(x)")
 
@@ -145,6 +150,7 @@ def main():
                             application_id=0x53514C53)  # "SQLS"
     freelist, freelist_info = build(1024, populate_freelist, user_version=-1)
     assert freelist_info["freelist_count"] > 0, "freelist fixture has no free pages"
+    overflow, overflow_info = build(512, populate_overflow)
     utf16, utf16_info = build(512, populate_empty, encoding="UTF-16le")
     big, big_info = build(65536, populate_empty, user_version=7)
     assert big_info["page_size"] == 65536
@@ -181,7 +187,7 @@ pub mod Fixtures {{
         case Ok(v)  => v
         case Err(m) => bug!("fixture ${{f#name}}: ${{m}}")
     }}
-{flix_fixture("tiny", tiny, tiny_info, "512-byte pages, one table with five rows covering every storage class.")}{flix_fixture("freelist", freelist, freelist_info, "1024-byte pages, a dropped table leaves pages on the freelist.")}{flix_fixture("utf16", utf16, utf16_info, "UTF-16le text encoding: must be rejected as unsupported.")}
+{flix_fixture("tiny", tiny, tiny_info, "512-byte pages, one table with five rows covering every storage class.")}{flix_fixture("freelist", freelist, freelist_info, "1024-byte pages, a dropped table leaves pages on the freelist.")}{flix_fixture("overflow", overflow, overflow_info, "512-byte pages, one row whose 1500-byte text spills into overflow pages.")}{flix_fixture("utf16", utf16, utf16_info, "UTF-16le text encoding: must be rejected as unsupported.")}
     ///
     /// `test/fixtures/pagesize64k.db`: 65536-byte pages (header value 1).
     ///
@@ -215,7 +221,8 @@ pub mod Fixtures {{
     with open(os.path.join(ROOT, "test", "fixtures", "pagesize64k.db"), "wb") as f:
         f.write(big)
     for name, data, info in [("tiny", tiny, tiny_info), ("freelist", freelist, freelist_info),
-                             ("utf16", utf16, utf16_info), ("pagesize64k", big, big_info)]:
+                             ("overflow", overflow, overflow_info), ("utf16", utf16, utf16_info),
+                             ("pagesize64k", big, big_info)]:
         print(f"{name:12} {len(data):7} bytes  {info}")
 
 

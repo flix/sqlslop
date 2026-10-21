@@ -36,6 +36,29 @@ pub mod SqlSlop.Bytes {
         Int32.bitwiseOr(Int32.leftShift(u16be(i, v), 16), u16be(i + 2, v))
 
     ///
+    /// Returns the big-endian signed 16-bit integer at `i`.
+    ///
+    pub def i16be(i: Int32, v: Vector[Int8]): Int64 = signExtend(16, Int32.toInt64(u16be(i, v)))
+
+    ///
+    /// Returns the big-endian signed 24-bit integer at `i`.
+    ///
+    pub def i24be(i: Int32, v: Vector[Int8]): Int64 =
+        signExtend(24, Int64.bitwiseOr(Int64.leftShift(Int32.toInt64(u8(i, v)), 16), Int32.toInt64(u16be(i + 1, v))))
+
+    ///
+    /// Returns the big-endian signed 48-bit integer at `i`.
+    ///
+    pub def i48be(i: Int32, v: Vector[Int8]): Int64 =
+        signExtend(48, Int64.bitwiseOr(Int64.leftShift(Int32.toInt64(u16be(i, v)), 32), u32be(i + 2, v)))
+
+    ///
+    /// Sign-extends the low `bits` bits of `x` to 64 bits.
+    ///
+    def signExtend(bits: Int32, x: Int64): Int64 =
+        Int64.rightShift(Int64.leftShift(x, 64 - bits), 64 - bits)
+
+    ///
     /// Returns the big-endian signed 64-bit integer at `i`.
     ///
     pub def i64be(i: Int32, v: Vector[Int8]): Int64 =
