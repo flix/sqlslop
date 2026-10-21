@@ -14,6 +14,7 @@ pub mod SqlSlop.Plan {
     use SqlSlop.Schema
     use SqlSlop.Schema.Affinity
     use SqlSlop.Schema.Entry
+    use SqlSlop.Schema.Index
     use SqlSlop.Schema.Table
     use SqlSlop.SqlError.SqlError
     use SqlSlop.Sql.Ast
@@ -31,14 +32,12 @@ pub mod SqlSlop.Plan {
     pub enum Plan {
         // One row with no columns (SELECT without FROM).
         case Single
-        // Every row of the table.
-        case Scan(Table)
-        // The row whose rowid equals the expression, if any.
-        case Lookup(Table, BExpr)
+        // Rows of a table reached through an access path (expressions over an empty row).
+        case Scan(Table, Access)
         case Filter(Plan, BExpr)
         // left input, right table, join kind, ON predicate over the combined row,
-        // and optionally an expression over the left row giving the right rowid.
-        case NestedLoop(Plan, Table, JoinKind, Option[BExpr], Option[BExpr])
+        // and the access path into the right table (expressions over the left row).
+        case NestedLoop(Plan, Table, JoinKind, Option[BExpr], Access)
         // input, input width, group keys, aggregates; output = representative row ++ aggregate values
         case Aggregate(Plan, Int32, List[BExpr], List[AggSpec])
         // keys with ascending flags
@@ -47,6 +46,19 @@ pub mod SqlSlop.Plan {
         case Distinct(Plan)
         // limit, offset
         case Limit(Plan, Option[BExpr], Option[BExpr])
+    }
+
+    ///
+    /// How the rows of a table are reached.
+    ///
+    pub enum Access {
+        // every row, in rowid order
+        case Full
+        // the single row with this rowid
+        case Rowid(BExpr)
+        // index, equality values for a prefix of its columns, then optional
+        // lower and upper bounds (value, inclusive) on the next column
+        case IndexRange(Index, List[BExpr], Option[(BExpr, Bool)], Option[(BExpr, Bool)])
     }
 
     ///
@@ -74,7 +86,7 @@ pub mod SqlSlop.Plan {
 
     pub type alias Query = { plan = Plan, columns = Vector[String] }
 
-    type alias TableScope = { tableName = String, asName = Option[String], table = Table, offset = Int32, rowidSlot = Int32 }
+    type alias TableScope = { tableName = String, asName = Option[String], table = Table, offset = Int32, rowidSlot = Int32, indexes = List[Index] }
 
     type alias Scope = { tables = List[TableScope], width = Int32 }
 
@@ -103,11 +115,7 @@ pub mod SqlSlop.Plan {
             case Some(first) =>
                 let w = tableWidth(first#table);
                 let mine = List.filter(c -> maxSlot(c) < w, conjs);
-                let base = match List.findMap(c -> rowidEquality(c, first#rowidSlot, 0), mine) {
-                    case Some(key) => Plan.Lookup(first#table, key)
-                    case None      => Plan.Scan(first#table)
-                };
-                withFilter(base, mine)
+                withFilter(Plan.Scan(first#table, chooseAccess(first, mine)), mine)
         };
         let joined = List.foldLeft((acc, js) -> {
             let (plan0, scopeSoFar) = acc;
@@ -119,12 +127,10 @@ pub mod SqlSlop.Plan {
             let onConjs = Option.map(conjuncts, on) |> Option.getWithDefault(Nil);
             let plan1 = match j#kind {
                 case JoinKind.Left =>
-                    let key = List.findMap(c -> rowidEquality(c, sc#rowidSlot, off), onConjs);
-                    withFilter(Plan.NestedLoop(plan0, sc#table, JoinKind.Left, on, key), mine)
+                    withFilter(Plan.NestedLoop(plan0, sc#table, JoinKind.Left, on, chooseAccess(sc, onConjs)), mine)
                 case kind =>
                     let all = List.append(onConjs, mine);
-                    let key = List.findMap(c -> rowidEquality(c, sc#rowidSlot, off), all);
-                    Plan.NestedLoop(plan0, sc#table, kind, conjoin(all), key)
+                    Plan.NestedLoop(plan0, sc#table, kind, conjoin(all), chooseAccess(sc, all))
             };
             (plan1, scopeHere)
         }, (source, { tables = Option.toList(firstTable), width = Option.map(f -> tableWidth(f#table), firstTable) |> Option.getWithDefault(0) }), joinScopes);
@@ -178,7 +184,117 @@ pub mod SqlSlop.Plan {
             let table = Schema.tableInfo(e);
             let n = Vector.length(table#columns);
             { tableName = table#name, asName = t#asName, table = table, offset = offset,
-              rowidSlot = offset + Option.getWithDefault(n, table#rowidAlias) }
+              rowidSlot = offset + Option.getWithDefault(n, table#rowidAlias),
+              indexes = Schema.usableIndexes(table#name, entries) }
+    }
+
+    ///
+    /// Picks the access path for a table given the conjuncts that can be
+    /// evaluated once its row is available: a rowid equality first, then the
+    /// index with the longest equality prefix (plus a range on the next
+    /// column), else a full scan. Expressions used as keys may only read
+    /// slots of tables to the left.
+    ///
+    def chooseAccess(sc: TableScope, conjs: List[BExpr]): Access =
+        match List.findMap(c -> rowidEquality(c, sc#rowidSlot, sc#offset), conjs) {
+            case Some(key) => Access.Rowid(key)
+            case None =>
+                let candidates = List.filterMap(ix -> indexAccess(sc, ix, conjs), sc#indexes);
+                match List.sortWith((a, b) -> Order.compare(snd(b), snd(a)), candidates) {
+                    case (access, _) :: _ => access
+                    case Nil => Access.Full
+                }
+        }
+
+    ///
+    /// The access path through `ix`, with its score (equality columns, range), if usable.
+    ///
+    def indexAccess(sc: TableScope, ix: Index, conjs: List[BExpr]): Option[(Access, (Int32, Int32))] =
+        let slots = Vector.toList(Vector.map(c -> Option.map(i -> sc#offset + i, Schema.columnIndex(fst(c), sc#table)), ix#columns));
+        if (List.exists(Option.isEmpty, slots)) None
+        else {
+            let outer = e -> maxSlot(e) < sc#offset;
+            def equalityOn(slot) = List.findMap(c -> match c {
+                case BExpr.Binary(BinOp.Eq, BExpr.Col(s, _), e) if s == slot and outer(e) => Some(e)
+                case BExpr.Binary(BinOp.Eq, e, BExpr.Col(s, _)) if s == slot and outer(e) => Some(e)
+                case _ => None
+            }, conjs);
+            def prefix(rest, acc) = match rest {
+                case Some(slot) :: more => match equalityOn(slot) {
+                    case Some(e) => prefix(more, e :: acc)
+                    case None    => (List.reverse(acc), Some(slot))
+                }
+                case _ => (List.reverse(acc), None)
+            };
+            let (eqs, next) = prefix(slots, Nil);
+            let (lower, upper) = match next {
+                case None => (None, None)
+                case Some(slot) => rangeOn(slot, conjs, outer)
+            };
+            let hasRange = not Option.isEmpty(lower) or not Option.isEmpty(upper);
+            if (List.isEmpty(eqs) and not hasRange) None
+            else Some((Access.IndexRange(ix, eqs, lower, upper), (List.length(eqs), if (hasRange) 1 else 0)))
+        }
+
+    ///
+    /// Lower and upper bounds on `slot` from `<`, `<=`, `>`, `>=` and BETWEEN conjuncts.
+    ///
+    def rangeOn(slot: Int32, conjs: List[BExpr], outer: BExpr -> Bool): (Option[(BExpr, Bool)], Option[(BExpr, Bool)]) =
+        List.foldLeft((acc, c) -> {
+            let (lo, hi) = acc;
+            match c {
+                case BExpr.Binary(BinOp.Gt, BExpr.Col(s, _), e) if s == slot and outer(e) => (Some((e, false)), hi)
+                case BExpr.Binary(BinOp.Ge, BExpr.Col(s, _), e) if s == slot and outer(e) => (Some((e, true)), hi)
+                case BExpr.Binary(BinOp.Lt, BExpr.Col(s, _), e) if s == slot and outer(e) => (lo, Some((e, false)))
+                case BExpr.Binary(BinOp.Le, BExpr.Col(s, _), e) if s == slot and outer(e) => (lo, Some((e, true)))
+                case BExpr.Binary(BinOp.Lt, e, BExpr.Col(s, _)) if s == slot and outer(e) => (Some((e, false)), hi)
+                case BExpr.Binary(BinOp.Le, e, BExpr.Col(s, _)) if s == slot and outer(e) => (Some((e, true)), hi)
+                case BExpr.Binary(BinOp.Gt, e, BExpr.Col(s, _)) if s == slot and outer(e) => (lo, Some((e, false)))
+                case BExpr.Binary(BinOp.Ge, e, BExpr.Col(s, _)) if s == slot and outer(e) => (lo, Some((e, true)))
+                case BExpr.Between(false, BExpr.Col(s, _), l, h) if s == slot and outer(l) and outer(h) => (Some((l, true)), Some((h, true)))
+                case _ => acc
+            }
+        }, (None, None), conjs)
+
+    ///
+    /// Renders the plan tree, one operator per line, innermost input first,
+    /// in the spirit of EXPLAIN QUERY PLAN.
+    ///
+    pub def explain(q: Query): String =
+        def lines(p, depth) = {
+            let pad = String.repeat(2 * depth, " ");
+            match p {
+                case Plan.Single => "${pad}SINGLE ROW" :: Nil
+                case Plan.Scan(t, a) => "${pad}${describeAccess(t, a)}" :: Nil
+                case Plan.Filter(c, _) => List.append(lines(c, depth + 1), "${pad}FILTER" :: Nil)
+                case Plan.NestedLoop(c, t, kind, _, a) =>
+                    List.append(lines(c, depth + 1), "${pad}${kindName(kind)} JOIN ${describeAccess(t, a)}" :: Nil)
+                case Plan.Aggregate(c, _, keys, specs) =>
+                    List.append(lines(c, depth + 1), "${pad}AGGREGATE ${List.length(specs)} functions GROUP BY ${List.length(keys)} keys" :: Nil)
+                case Plan.Sort(c, keys) => List.append(lines(c, depth + 1), "${pad}SORT BY ${List.length(keys)} keys" :: Nil)
+                case Plan.Project(c, es) => List.append(lines(c, depth + 1), "${pad}PROJECT ${List.length(es)} columns" :: Nil)
+                case Plan.Distinct(c) => List.append(lines(c, depth + 1), "${pad}DISTINCT" :: Nil)
+                case Plan.Limit(c, _, _) => List.append(lines(c, depth + 1), "${pad}LIMIT" :: Nil)
+            }
+        };
+        String.unlines(lines(q#plan, 0))
+
+    def kindName(k: JoinKind): String = match k {
+        case JoinKind.Inner => "INNER"
+        case JoinKind.Left  => "LEFT"
+        case JoinKind.Cross => "CROSS"
+    }
+
+    def describeAccess(t: Table, a: Access): String = match a {
+        case Access.Full => "SCAN ${t#name}"
+        case Access.Rowid(_) => "SEARCH ${t#name} USING INTEGER PRIMARY KEY (rowid=?)"
+        case Access.IndexRange(ix, eqs, lo, hi) =>
+            let names = Vector.toList(Vector.map(fst, ix#columns));
+            let eqTerms = List.map(n -> "${n}=?", List.take(List.length(eqs), names));
+            let next = Option.getWithDefault("?", List.nth(List.length(eqs), names));
+            let loTerm = match lo { case Some((_, inc)) => ("${next}>${if (inc) "=" else ""}?") :: Nil case None => Nil };
+            let hiTerm = match hi { case Some((_, inc)) => ("${next}<${if (inc) "=" else ""}?") :: Nil case None => Nil };
+            "SEARCH ${t#name} USING INDEX ${ix#name} (${String.intercalate(" AND ", List.append(eqTerms, List.append(loTerm, hiTerm)))})"
     }
 
     def withFilter(p: Plan, conjs: List[BExpr]): Plan = match conjoin(conjs) {

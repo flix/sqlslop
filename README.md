@@ -16,7 +16,8 @@ milestones.
 | M4 SQL lexer/parser for `SELECT` and `CREATE TABLE/INDEX`, column binding (affinity, rowid alias) | done |
 | M5 `Eval` + `Exec`: single-table `SELECT` with `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`, scalar functions; golden tests vs Python | done |
 | M6 aggregates, `GROUP BY`/`HAVING`, `DISTINCT`, inner/left/cross nested-loop joins | done |
-| M7 index b-trees: `IndexSeek` for equality and ranges, planner picks them | next |
+| M7 index b-trees: seeks for equality prefixes and ranges, planner picks them, `explain` | done |
+| M8 CLI polish: REPL, output formats, error messages with positions | next |
 
 ## Usage
 
@@ -61,6 +62,13 @@ TrackId  Name                                     UnitPrice
 java -jar flix.jar run -- tables test/fixtures/Chinook_Sqlite.sqlite   # one table name per line, sorted
 java -jar flix.jar run -- schema test/fixtures/Chinook_Sqlite.sqlite   # every CREATE statement
 java -jar flix.jar run -- schema test/fixtures/Chinook_Sqlite.sqlite Album
+java -jar flix.jar run -- explain test/fixtures/Chinook_Sqlite.sqlite "SELECT * FROM Album al JOIN Track t ON t.AlbumId = al.AlbumId WHERE al.ArtistId = 1"
+```
+
+```
+    SEARCH Album USING INDEX IFK_AlbumArtistId (ArtistId=?)
+  INNER JOIN SEARCH Track USING INDEX IFK_TrackAlbumId (AlbumId=?)
+PROJECT 12 columns
 ```
 
 ```
@@ -94,7 +102,8 @@ src/SqlSlop/Value.flix      Value enum: Null | Integer | Real | Text | Blob
 src/SqlSlop/Emit.flix       eff Emit[t] { emit(x) } with collect/count handlers
 src/SqlSlop/Record.flix     record format (serial types) -> Vector[Value]
 src/SqlSlop/BTree.flix      page headers, cells, overflow chains, tableScan(root) emitting
-                            (rowid, payload), tableSeek(root, rowid) by binary search
+                            (rowid, payload), tableSeek(root, rowid) by binary search,
+                            forEachIndexEntry(root, lower, upper) pruned in-order walk of an index
 src/SqlSlop/Schema.flix     sqlite_schema entries; tableInfo/indexInfo bind columns, affinity, rowid alias
 src/SqlSlop/Sql.flix        reserved words
 src/SqlSlop/Sql/Token.flix  tokens with positions
@@ -105,7 +114,8 @@ src/SqlSlop/Sql/Parser.flix recursive-descent parser with SQLite's precedence; e
 src/SqlSlop/Eval.flix       value semantics: storage-class order, 3-valued logic, affinity, arithmetic
                             with overflow-to-real, %!.15g real formatting, LIKE, scalar functions
 src/SqlSlop/Plan.flix       binder and planner: names -> row slots across joined tables, WHERE pushdown,
-                            rowid = k -> Lookup / keyed NestedLoop, aggregate calls -> slots
+                            access path per table (rowid seek, index range, scan), aggregate calls -> slots,
+                            explain
 src/SqlSlop/Exec.flix       push-based operators over Emit[Row]: Scan, Lookup, Filter, NestedLoop,
                             Aggregate, Sort, Project, Distinct, Limit
 tools/golden.py             runs tools/golden_queries.txt through Python's sqlite3 -> test/golden/chinook.json
@@ -143,9 +153,14 @@ expression, alias or column number), `LIMIT`/`OFFSET`, the expression
 grammar below, and the scalar functions `length, upper, lower, abs,
 coalesce, ifnull, nullif, typeof, substr, instr, trim, ltrim, rtrim, round,
 hex, replace, quote, min, max`. `WHERE` conjuncts are pushed to the earliest
-table they can be evaluated at; `rowid = k` on a table (or a join condition
-on the right table's rowid) becomes a b-tree seek, other joins materialise
-the right table once. Subqueries are not supported. The full grammar:
+table they can be evaluated at. Access paths, chosen per table: `rowid = k`
+is a table b-tree seek; an equality prefix of an index's columns plus an
+optional `<`/`<=`/`>`/`>=`/`BETWEEN` range on the next column is an index
+range walk followed by a rowid seek per hit (automatic `PRIMARY KEY`
+indexes included; only BINARY-collated, non-partial, ascending indexes are
+used); anything else is a scan, and joins without a usable key materialise
+the right table once. `sqlslop explain` shows the choice. Subqueries are
+not supported. The full grammar:
 
 ```
 SELECT [DISTINCT] cols FROM t [AS a] {[LEFT|INNER|CROSS] JOIN u [ON e] | , u}

@@ -176,7 +176,7 @@ def chinookSchemaBinding(): Unit \ {Assert, Fs.FileRead} =
     let result = run {
         let entries = SqlSlop.Schema.load();
         let tables = List.map(SqlSlop.Schema.tableInfo, SqlSlop.Schema.tables(entries));
-        let indexes = List.map(SqlSlop.Schema.indexInfo, SqlSlop.Schema.indexes(entries));
+        let indexes = List.map(e -> SqlSlop.Schema.indexInfo(e, entries), SqlSlop.Schema.indexes(entries));
         (tables, indexes)
     } with Pager.runWithFileRead(chinookPath())
       with Fail.toResult;
@@ -201,7 +201,14 @@ def chinookSchemaBinding(): Unit \ {Assert, Fs.FileRead} =
                     Assert.assertFalse((Vector.get(5, track#columns))#notNull)
             };
             Assert.assertEq(expected = 11, List.length(indexes));
-            Assert.assertEq(expected = 1, List.length(List.filter(Option.isEmpty, indexes)));
+            Assert.assertEq(expected = 0, List.length(List.filter(Option.isEmpty, indexes)));
+            match List.find(i -> i#name == "sqlite_autoindex_PlaylistTrack_1", List.flatMap(Option.toList, indexes)) {
+                case None => Assert.fail("autoindex not derived")
+                case Some(a) =>
+                    Assert.assertEq(expected = Vector#{("PlaylistId", true), ("TrackId", true)}, a#columns);
+                    Assert.assertTrue(a#unique);
+                    Assert.assertTrue(a#binary)
+            };
             match List.find(i -> i#name == "IFK_TrackAlbumId", List.flatMap(Option.toList, indexes)) {
                 case None => Assert.fail("IFK_TrackAlbumId missing")
                 case Some(i) =>

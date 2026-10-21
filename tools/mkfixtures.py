@@ -95,6 +95,8 @@ def populate_joins(con):
     con.execute("CREATE TABLE b(id INTEGER PRIMARY KEY, a_id INTEGER, v REAL)")
     con.executemany("INSERT INTO b VALUES (?, ?, ?)",
                     [(10, 1, 1.5), (11, 1, 2.5), (12, 2, None), (13, 99, 4.0)])
+    con.execute("CREATE INDEX b_a_id ON b(a_id)")
+    con.execute("CREATE INDEX b_v_nocase ON b(v COLLATE NOCASE)")
 
 
 LARGE_ROWS = 10000

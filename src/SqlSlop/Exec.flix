@@ -13,6 +13,7 @@ pub mod SqlSlop.Exec {
     use SqlSlop.Fail.Fail
     use SqlSlop.Pager.Pager
     use SqlSlop.Plan
+    use SqlSlop.Plan.Access
     use SqlSlop.Plan.AggSpec
     use SqlSlop.Plan.BExpr
     use SqlSlop.Plan.Plan
@@ -62,11 +63,7 @@ pub mod SqlSlop.Exec {
     ///
     pub def execute(p: Plan): Unit \ {Emit[Row], Pager, Fail} = match p {
         case Plan.Single => Emit.emit(Vector#{})
-        case Plan.Scan(t) => BTree.forEachRow(t#rootPage, r -> Emit.emit(toRow(t, fst(r), snd(r))))
-        case Plan.Lookup(t, key) => match seekRow(t, eval(key, Vector#{})) {
-            case Some(row) => Emit.emit(row)
-            case None      => ()
-        }
+        case Plan.Scan(t, access) => accessRows(t, access, Vector#{}, row -> Emit.emit(row))
         case Plan.Filter(child, pred) =>
             run {
                 execute(child)
@@ -76,23 +73,7 @@ pub mod SqlSlop.Exec {
                     k()
                 }
             }
-        case Plan.NestedLoop(left, t, kind, on, Some(key)) =>
-            let nulls = Vector.init(_ -> Value.Null, Vector.length(t#columns) + 1);
-            run {
-                execute(left)
-            } with handler Emit {
-                def emit(lrow, k) = {
-                    let matched = match seekRow(t, eval(key, lrow)) {
-                        case None => false
-                        case Some(rrow) =>
-                            let row = Vector.append(lrow, rrow);
-                            if (onHolds(on, row)) { Emit.emit(row); true } else false
-                    };
-                    if (not matched and kind == JoinKind.Left) Emit.emit(Vector.append(lrow, nulls)) else ();
-                    k()
-                }
-            }
-        case Plan.NestedLoop(left, t, kind, on, None) => region rc {
+        case Plan.NestedLoop(left, t, kind, on, Access.Full) => region rc {
             let buf = MutList.empty(rc);
             BTree.forEachRow(t#rootPage, r -> MutList.push(toRow(t, fst(r), snd(r)), buf));
             let right = MutList.toVector(buf);
@@ -110,6 +91,21 @@ pub mod SqlSlop.Exec {
                 }
             }
         }
+        case Plan.NestedLoop(left, t, kind, on, access) =>
+            let nulls = Vector.init(_ -> Value.Null, Vector.length(t#columns) + 1);
+            run {
+                execute(left)
+            } with handler Emit {
+                def emit(lrow, k) = region rc {
+                    let any = Ref.fresh(rc, false);
+                    accessRows(t, access, lrow, rrow -> {
+                        let row = Vector.append(lrow, rrow);
+                        if (onHolds(on, row)) { Ref.put(true, any); Emit.emit(row) } else ()
+                    });
+                    if (not Ref.get(any) and kind == JoinKind.Left) Emit.emit(Vector.append(lrow, nulls)) else ();
+                    k()
+                }
+            }
         case Plan.Aggregate(child, width, keys, specs) => region rc {
             let groups = MutMap.empty(rc);
             // bare columns come from the first row of the group, or from the
@@ -207,6 +203,54 @@ pub mod SqlSlop.Exec {
     }
 
     def countStar(): AggSpec = { name = "count", arg = None, distinct = false, separator = None }
+
+    ///
+    /// Calls `f` on each row of `t` reached through `access`, whose key
+    /// expressions are evaluated over `outer`.
+    ///
+    def accessRows(t: Table, access: Access, outer: Row, f: Row -> Unit \ ef): Unit \ {ef, Pager, Fail} = match access {
+        case Access.Full => BTree.forEachRow(t#rootPage, r -> f(toRow(t, fst(r), snd(r))))
+        case Access.Rowid(key) => match seekRow(t, eval(key, outer)) {
+            case Some(row) => f(row)
+            case None      => ()
+        }
+        case Access.IndexRange(ix, eqs, lo, hi) =>
+            let affinities = Vector.toList(Vector.map(c -> Option.map(i -> (Vector.get(i, t#columns))#affinity, Schema.columnIndex(fst(c), t)) |> Option.getWithDefault(Affinity.BlobAffinity), ix#columns));
+            let keyed = (i, e) -> Eval.applyAffinity(Option.getWithDefault(Affinity.BlobAffinity, List.nth(i, affinities)), eval(e, outer));
+            let eqValues = List.mapWithIndex(keyed, eqs);
+            // an equality with NULL matches nothing
+            if (List.exists(v -> v == Value.Null, eqValues)) ()
+            else {
+                let n = List.length(eqs);
+                let bound = b -> Option.map(p -> (List.append(eqValues, keyed(n, fst(p)) :: Nil), snd(p)), b);
+                let lower = match bound(lo) { case Some(x) => Some(x) case None => if (n == 0) None else Some((eqValues, true)) };
+                let upper = match bound(hi) { case Some(x) => Some(x) case None => if (n == 0) None else Some((eqValues, true)) };
+                BTree.forEachIndexEntry(ix#rootPage, lower, upper, compareEntry, entry -> {
+                    match Vector.last(entry) {
+                        case Some(Value.Integer(rowid)) => match BTree.tableSeek(t#rootPage, rowid) {
+                            case Some(payload) => f(toRow(t, rowid, payload))
+                            case None => ()
+                        }
+                        case _ => Fail.corrupt("index ${ix#name} entry without a rowid")
+                    }
+                })
+            }
+    }
+
+    ///
+    /// Compares an index entry with a key prefix, column by column.
+    ///
+    def compareEntry(entry: Vector[Value], key: List[Value]): Comparison =
+        def loop(i, rest) = match rest {
+            case Nil => Comparison.EqualTo
+            case k :: more =>
+                let v = if (i < Vector.length(entry)) Vector.get(i, entry) else Value.Null;
+                match Eval.compare(v, k) {
+                    case Comparison.EqualTo => loop(i + 1, more)
+                    case c => c
+                }
+        };
+        loop(0, key)
 
     def onHolds(on: Option[BExpr], row: Row): Bool \ Fail = match on {
         case None    => true

@@ -30,7 +30,9 @@ pub mod SqlSlop.Schema {
         name = String,
         declaredType = Option[String],
         affinity = Affinity,
-        notNull = Bool
+        notNull = Bool,
+        // COLLATE name, if any (only BINARY, the default, is supported for index seeks)
+        collation = Option[String]
     }
 
     ///
@@ -41,7 +43,9 @@ pub mod SqlSlop.Schema {
         rootPage = Int32,
         columns = Vector[Column],
         // Index of the column that aliases the rowid (INTEGER PRIMARY KEY), if any.
-        rowidAlias = Option[Int32]
+        rowidAlias = Option[Int32],
+        // Declared PRIMARY KEY columns (empty when the key is the rowid alias).
+        primaryKey = List[String]
     }
 
     ///
@@ -54,7 +58,9 @@ pub mod SqlSlop.Schema {
         unique = Bool,
         // column name and ascending flag
         columns = Vector[(String, Bool)],
-        partial = Bool
+        partial = Bool,
+        // true when every column is ordered by the BINARY collation
+        binary = Bool
     }
 
     pub type alias Entry = {
@@ -108,33 +114,82 @@ pub mod SqlSlop.Schema {
                     if (ct#withoutRowid) Fail.unsupported("table ${e#name} is WITHOUT ROWID")
                     else {
                         let columns = List.map(c -> {
-                            name = c#name, declaredType = c#declaredType, affinity = affinityOf(c#declaredType), notNull = c#notNull
+                            name = c#name, declaredType = c#declaredType, affinity = affinityOf(c#declaredType),
+                            notNull = c#notNull, collation = c#collation
                         }, ct#columns) |> List.toVector;
-                        { name = ct#name, rootPage = e#rootPage, columns = columns, rowidAlias = rowidAlias(ct) }
+                        let aliasCol = rowidAlias(ct);
+                        let primaryKey =
+                            if (not Option.isEmpty(aliasCol)) Nil
+                            else if (not List.isEmpty(ct#tablePrimaryKey)) ct#tablePrimaryKey
+                            else List.filterMap(c -> if (c#primaryKey) Some(c#name) else None, ct#columns);
+                        { name = ct#name, rootPage = e#rootPage, columns = columns, rowidAlias = aliasCol, primaryKey = primaryKey }
                     }
                 case _ => Fail.corrupt("schema entry ${e#name} is not a CREATE TABLE statement")
             }
         }
 
     ///
-    /// Parses the CREATE INDEX statement of `e`. Returns `None` for automatic
-    /// indexes (no statement) and fails for indexes on expressions.
+    /// Parses the CREATE INDEX statement of `e`, or derives the columns of an
+    /// automatic index (`sqlite_autoindex_<table>_1`, no statement) from the
+    /// table's PRIMARY KEY. Returns `None` for automatic indexes that cannot
+    /// be derived and fails for indexes on expressions.
     ///
-    pub def indexInfo(e: Entry): Option[Index] \ Fail =
+    pub def indexInfo(e: Entry, entries: List[Entry]): Option[Index] \ Fail =
         if (e#kind != "index") Fail.fail(SqlSlop.SqlError.SqlError.Runtime("${e#name} is a ${e#kind}, not an index"))
         else match e#sql {
-            case None => None
+            case None =>
+                if (not String.endsWith(suffix = "_1", e#name)) None
+                else match findTable(e#tblName, entries) {
+                    case None => None
+                    case Some(te) =>
+                        let t = tableInfo(te);
+                        if (List.isEmpty(t#primaryKey)) None
+                        else Some({ name = e#name, table = t#name, rootPage = e#rootPage, unique = true,
+                                    columns = List.map(c -> (c, true), t#primaryKey) |> List.toVector, partial = false,
+                                    binary = List.forAll(c -> isBinary(columnCollation(c, t)), t#primaryKey) })
+                }
             case Some(sql) => match Parser.parseStatement(sql) {
                 case Stmt.CreateIndex(ci) =>
-                    let columns = List.map(c -> match fst(c) {
-                        case Expr.Column(None, name) => (name, snd(c))
-                        case other => Fail.unsupported("index ${e#name} on expression ${SqlSlop.Sql.Ast.exprToSql(other)}")
+                    let table = Option.map(tableInfo, findTable(ci#table, entries));
+                    let columns = List.map(c -> {
+                        let (ex, asc, _) = c;
+                        match ex {
+                            case Expr.Column(None, name) => (name, asc)
+                            case other => Fail.unsupported("index ${e#name} on expression ${SqlSlop.Sql.Ast.exprToSql(other)}")
+                        }
                     }, ci#columns) |> List.toVector;
+                    let binary = List.forAll(c -> {
+                        let (ex, _, co) = c;
+                        let colCo = match (ex, table) {
+                            case (Expr.Column(None, name), Some(t)) => columnCollation(name, t)
+                            case _ => None
+                        };
+                        isBinary(co) and isBinary(colCo)
+                    }, ci#columns);
                     Some({ name = ci#name, table = ci#table, rootPage = e#rootPage, unique = ci#unique,
-                           columns = columns, partial = not Option.isEmpty(ci#partial) })
+                           columns = columns, partial = not Option.isEmpty(ci#partial), binary = binary })
                 case _ => Fail.corrupt("schema entry ${e#name} is not a CREATE INDEX statement")
             }
         }
+
+    ///
+    /// The indexes of table `name` that seeks can use: binary collation,
+    /// not partial, all columns ascending and resolvable.
+    ///
+    pub def usableIndexes(name: String, entries: List[Entry]): List[Index] \ Fail =
+        let lower = String.toLowerCase(name);
+        indexes(entries)
+            |> List.filter(e -> String.toLowerCase(e#tblName) == lower)
+            |> List.filterMap(e -> indexInfo(e, entries))
+            |> List.filter(i -> i#binary and not i#partial and Vector.forAll(snd, i#columns))
+
+    def columnCollation(name: String, t: Table): Option[String] =
+        Option.flatMap(i -> (Vector.get(i, t#columns))#collation, columnIndex(name, t))
+
+    def isBinary(co: Option[String]): Bool = match co {
+        case None    => true
+        case Some(c) => String.toUpperCase(c) == "BINARY"
+    }
 
     ///
     /// Finds the position of column `name` in `t`, ignoring case.

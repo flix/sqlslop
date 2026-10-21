@@ -443,27 +443,27 @@ pub mod SqlSlop.Sql.Parser {
             case Token.Word(w) if not isColumnConstraintStart(w) => Some(typeName())
             case _ => None
         };
-        def constraints(pk, pkDesc, nn) = {
-            if (accept("CONSTRAINT")) { let _ = anyName(); constraints(pk, pkDesc, nn) }
+        def constraints(pk, pkDesc, nn, co) = {
+            if (accept("CONSTRAINT")) { let _ = anyName(); constraints(pk, pkDesc, nn, co) }
             else if (accept("PRIMARY")) {
                 expect("KEY");
                 let desc = if (accept("DESC")) true else { let _ = accept("ASC"); false };
                 conflictClause();
                 let _ = accept("AUTOINCREMENT");
-                constraints(true, desc, nn)
+                constraints(true, desc, nn, co)
             }
-            else if (accept("NOT")) { expect("NULL"); conflictClause(); constraints(pk, pkDesc, true) }
-            else if (accept("NULL")) { conflictClause(); constraints(pk, pkDesc, nn) }
-            else if (accept("UNIQUE")) { conflictClause(); constraints(pk, pkDesc, nn) }
-            else if (accept("CHECK")) { expectSym("("); let _ = expr(); expectSym(")"); constraints(pk, pkDesc, nn) }
-            else if (accept("DEFAULT")) { defaultValue(); constraints(pk, pkDesc, nn) }
-            else if (accept("COLLATE")) { let _ = anyName(); constraints(pk, pkDesc, nn) }
-            else if (accept("REFERENCES")) { foreignKeyClause(); constraints(pk, pkDesc, nn) }
+            else if (accept("NOT")) { expect("NULL"); conflictClause(); constraints(pk, pkDesc, true, co) }
+            else if (accept("NULL")) { conflictClause(); constraints(pk, pkDesc, nn, co) }
+            else if (accept("UNIQUE")) { conflictClause(); constraints(pk, pkDesc, nn, co) }
+            else if (accept("CHECK")) { expectSym("("); let _ = expr(); expectSym(")"); constraints(pk, pkDesc, nn, co) }
+            else if (accept("DEFAULT")) { defaultValue(); constraints(pk, pkDesc, nn, co) }
+            else if (accept("COLLATE")) { let c = anyName(); constraints(pk, pkDesc, nn, Some(c)) }
+            else if (accept("REFERENCES")) { foreignKeyClause(); constraints(pk, pkDesc, nn, co) }
             else if (peekIs("GENERATED") or peekIs("AS")) failHere("generated columns are not supported")
-            else (pk, pkDesc, nn)
+            else (pk, pkDesc, nn, co)
         };
-        let (primaryKey, primaryKeyDesc, notNull) = constraints(false, false, false);
-        { name = name, declaredType = declaredType, primaryKey = primaryKey, primaryKeyDesc = primaryKeyDesc, notNull = notNull }
+        let (primaryKey, primaryKeyDesc, notNull, collation) = constraints(false, false, false, None);
+        { name = name, declaredType = declaredType, primaryKey = primaryKey, primaryKeyDesc = primaryKeyDesc, notNull = notNull, collation = collation }
 
     def defaultValue(): Unit \ {Cursor, Fail} =
         if (acceptSym("(")) { let _ = expr(); expectSym(")") }
@@ -557,9 +557,9 @@ pub mod SqlSlop.Sql.Parser {
         expectSym("(");
         let columns = commaList(() -> {
             let e = expr();
-            if (accept("COLLATE")) { let _ = anyName(); () } else ();
+            let collation = if (accept("COLLATE")) Some(anyName()) else None;
             let asc = if (accept("DESC")) false else { let _ = accept("ASC"); true };
-            (e, asc)
+            (e, asc, collation)
         });
         expectSym(")");
         let partial = if (accept("WHERE")) Some(expr()) else None;

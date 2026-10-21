@@ -165,12 +165,129 @@ pub mod SqlSlop.BTree {
     /// page itself, per the file format's `U`, `P`, `X`, `M`, `K` rule.
     ///
     pub def localPayloadSize(usable: Int32, payload: Int32): Int32 =
-        let x = usable - 35;
+        localSize(usable, payload, usable - 35)
+
+    ///
+    /// The same rule for index cells, whose maximum local size is smaller.
+    ///
+    pub def indexLocalPayloadSize(usable: Int32, payload: Int32): Int32 =
+        localSize(usable, payload, ((usable - 12) * 64) / 255 - 23)
+
+    def localSize(usable: Int32, payload: Int32, x: Int32): Int32 =
         if (payload <= x) payload
         else {
             let m = ((usable - 12) * 32) / 255 - 23;
             let k = m + Int32.remainder(payload - m, usable - 4);
             if (k <= x) k else m
+        }
+
+    ///
+    /// An index entry: the indexed values followed by the rowid.
+    ///
+    pub type alias IndexEntry = Vector[SqlSlop.Value.Value]
+
+    ///
+    /// Calls `f` on every entry of the index b-tree rooted at `root` whose
+    /// key lies within the bounds, in index order. A bound is a key prefix
+    /// with an inclusive flag; `cmp(entry, prefix)` compares an entry with a
+    /// prefix (prefix order, so equal means "has this prefix"). Subtrees
+    /// below the lower bound are skipped and the walk stops past the upper one.
+    ///
+    pub def forEachIndexEntry(root: Int32, lower: Option[(List[SqlSlop.Value.Value], Bool)], upper: Option[(List[SqlSlop.Value.Value], Bool)],
+                              cmp: (IndexEntry, List[SqlSlop.Value.Value]) -> Comparison, f: IndexEntry -> Unit \ ef): Unit \ {ef, Pager, Fail} = region rc {
+        let done = Ref.fresh(rc, false);
+        let usable = Pager.usableSize();
+        // Is `entry` at or above the lower bound?
+        let aboveLower = entry -> match lower {
+            case None => true
+            case Some((key, inclusive)) => match cmp(entry, key) {
+                case Comparison.LessThan => false
+                case Comparison.EqualTo  => inclusive
+                case Comparison.GreaterThan => true
+            }
+        };
+        // Is `entry` past the upper bound?
+        let pastUpper = entry -> match upper {
+            case None => false
+            case Some((key, inclusive)) => match cmp(entry, key) {
+                case Comparison.GreaterThan => true
+                case Comparison.EqualTo  => not inclusive
+                case Comparison.LessThan => false
+            }
+        };
+        def visit(pageNo) = {
+            if (Ref.get(done)) ()
+            else {
+                let page = Pager.page(pageNo);
+                let hdr = parsePageHeader(pageNo, page);
+                match hdr#pageType {
+                    case PageType.IndexLeaf =>
+                        def cells(i) = {
+                            if (i >= hdr#cellCount or Ref.get(done)) ()
+                            else {
+                                let entry = indexCellEntry(usable, false, cellOffset(hdr, i, page), page);
+                                if (pastUpper(entry)) Ref.put(true, done)
+                                else {
+                                    if (aboveLower(entry)) f(entry) else ();
+                                    cells(i + 1)
+                                }
+                            }
+                        };
+                        cells(0)
+                    case PageType.IndexInterior =>
+                        def cells(i) = {
+                            if (i >= hdr#cellCount or Ref.get(done)) ()
+                            else {
+                                let off = cellOffset(hdr, i, page);
+                                let child = Bytes.i32be(off, page);
+                                let entry = indexCellEntry(usable, true, off, page);
+                                // the left child holds keys <= this entry: skip it when the entry is below the bound
+                                let belowLower = match lower {
+                                    case None => false
+                                    case Some((key, _)) => cmp(entry, key) == Comparison.LessThan
+                                };
+                                if (belowLower) cells(i + 1)
+                                else {
+                                    visit(child);
+                                    if (Ref.get(done)) ()
+                                    else if (pastUpper(entry)) Ref.put(true, done)
+                                    else {
+                                        if (aboveLower(entry)) f(entry) else ();
+                                        cells(i + 1)
+                                    }
+                                }
+                            }
+                        };
+                        cells(0);
+                        if (Ref.get(done)) () else visit(hdr#rightmostChild)
+                    case other => Fail.corrupt("page ${pageNo} is a ${other} page, expected an index page")
+                }
+            }
+        };
+        visit(root)
+    }
+
+    ///
+    /// Decodes the index cell at `offset` (interior cells start with a
+    /// 4-byte child pointer) into its record values.
+    ///
+    def indexCellEntry(usable: Int32, interior: Bool, offset: Int32, page: Vector[Int8]): IndexEntry \ {Pager, Fail} =
+        let start0 = if (interior) offset + 4 else offset;
+        let (payloadSize, n1) = Bytes.varint(start0, page);
+        let start = start0 + n1;
+        if (payloadSize < 0i64 or payloadSize > 2147483647i64) Fail.corrupt("index cell at ${offset} has payload size ${payloadSize}")
+        else {
+            let p = Int64.clampToInt32(min = 0, max = Int32.maxValue(), payloadSize);
+            let local = indexLocalPayloadSize(usable, p);
+            let payload =
+                if (local == p) {
+                    if (start + p > Vector.length(page)) Fail.corrupt("index cell payload at ${offset} runs past the end of the page")
+                    else Bytes.slice(start, p, page)
+                } else {
+                    if (start + local + 4 > Vector.length(page)) Fail.corrupt("index cell payload at ${offset} runs past the end of the page")
+                    else Vector.append(Bytes.slice(start, local, page), readOverflow(usable, Bytes.i32be(start + local, page), p - local))
+                };
+            SqlSlop.Record.decode(payload)
         }
 
     ///

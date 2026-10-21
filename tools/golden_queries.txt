@@ -92,3 +92,24 @@ SELECT Composer, COUNT(*) AS n FROM Track GROUP BY Composer ORDER BY n DESC, Com
 SELECT UnitPrice, COUNT(*) AS n FROM Track GROUP BY UnitPrice ORDER BY UnitPrice
 SELECT t.TrackId, t.Name, g.Name AS genre, mt.Name AS media FROM Track t LEFT JOIN Genre g ON g.GenreId = t.GenreId LEFT JOIN MediaType mt ON mt.MediaTypeId = t.MediaTypeId WHERE t.TrackId BETWEEN 3500 AND 3503 ORDER BY t.TrackId
 SELECT SUM(Total) AS total, BillingCountry FROM Invoice WHERE BillingCountry IN ('USA', 'Canada', 'Nowhere') GROUP BY BillingCountry ORDER BY BillingCountry
+# ---- M7: index seeks (equality, ranges, composite prefixes, affinity on keys)
+SELECT TrackId, AlbumId FROM Track WHERE AlbumId = 1 ORDER BY TrackId
+SELECT TrackId, AlbumId FROM Track WHERE AlbumId > 300 AND AlbumId < 305 ORDER BY TrackId
+SELECT TrackId, AlbumId FROM Track WHERE AlbumId BETWEEN 1 AND 2 ORDER BY TrackId
+SELECT TrackId, AlbumId FROM Track WHERE AlbumId = '1' ORDER BY TrackId
+SELECT TrackId, AlbumId FROM Track WHERE AlbumId >= 345 ORDER BY TrackId
+SELECT TrackId, AlbumId FROM Track WHERE AlbumId <= 2 ORDER BY TrackId
+SELECT COUNT(*) AS n FROM PlaylistTrack WHERE PlaylistId = 1
+SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 1 AND TrackId > 3400 ORDER BY TrackId
+SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 18 AND TrackId BETWEEN 597 AND 600 ORDER BY TrackId
+SELECT TrackId FROM Track WHERE AlbumId = 1 OR AlbumId = 2 ORDER BY TrackId
+SELECT COUNT(*) AS n FROM Track WHERE AlbumId IS NULL
+SELECT COUNT(*) AS n FROM Track WHERE AlbumId = NULL
+SELECT COUNT(*) AS n FROM Track WHERE AlbumId = 1.0
+SELECT COUNT(*) AS n FROM Track WHERE AlbumId = 1.5
+SELECT COUNT(*) AS n FROM Track WHERE GenreId = 1 AND AlbumId = 1
+SELECT il.InvoiceLineId, il.UnitPrice FROM Invoice i JOIN InvoiceLine il ON il.InvoiceId = i.InvoiceId WHERE i.InvoiceId = 10 ORDER BY il.InvoiceLineId
+SELECT c.LastName, COUNT(i.InvoiceId) AS n FROM Customer c LEFT JOIN Invoice i ON i.CustomerId = c.CustomerId AND i.Total > 10 GROUP BY c.CustomerId ORDER BY n DESC, c.CustomerId LIMIT 3
+SELECT e.LastName, COUNT(c.CustomerId) AS n FROM Employee e LEFT JOIN Customer c ON c.SupportRepId = e.EmployeeId GROUP BY e.EmployeeId ORDER BY e.EmployeeId
+SELECT t.TrackId FROM PlaylistTrack pt JOIN Track t ON t.TrackId = pt.TrackId WHERE pt.PlaylistId = 17 ORDER BY t.TrackId
+SELECT pt.PlaylistId, COUNT(*) AS n FROM Track t JOIN PlaylistTrack pt ON pt.TrackId = t.TrackId WHERE t.AlbumId = 1 GROUP BY pt.PlaylistId ORDER BY pt.PlaylistId

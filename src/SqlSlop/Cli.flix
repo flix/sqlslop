@@ -6,6 +6,7 @@
 /// sqlslop tables <db>          list the tables
 /// sqlslop schema <db> [name]   print CREATE statements
 /// sqlslop <db> "<sql>"         run one SELECT and print the rows
+/// sqlslop explain <db> "<sql>" print the access plan of a SELECT
 /// sqlslop --version
 /// sqlslop --help
 /// ```
@@ -34,6 +35,7 @@ pub mod SqlSlop.Cli {
         case "tables" :: path :: Nil => tables(path)
         case "schema" :: path :: Nil => schema(path, None)
         case "schema" :: path :: name :: Nil => schema(path, Some(name))
+        case "explain" :: path :: sql :: Nil => explain(path, sql)
         case path :: sql :: Nil    => runQuery(path, sql)
         case "--version" :: Nil    => Console.println("sqlslop ${SqlSlop.version()}")
         case "--help" :: Nil       => Console.println(usage())
@@ -54,6 +56,7 @@ pub mod SqlSlop.Cli {
             "       sqlslop tables <db>          list the tables" ::
             "       sqlslop schema <db> [name]   print the CREATE statements, or those of one table" ::
             "       sqlslop <db> \"<sql>\"         run one SELECT statement" ::
+            "       sqlslop explain <db> \"<sql>\" print the access plan of a SELECT" ::
             "       sqlslop --version" ::
             "       sqlslop --help" :: Nil)
 
@@ -124,6 +127,21 @@ pub mod SqlSlop.Cli {
         match result {
             case Ok((columns, rows)) => Console.print(formatTable(columns, rows))
             case Err(e)              => fatal(path, e)
+        }
+
+    ///
+    /// Prints the operators of a SELECT and the access path of each table.
+    ///
+    def explain(path: String, sql: String): Unit \ {Console, Exit, FileRead} =
+        let result = run {
+            let stmt = SqlSlop.Sql.Parser.parseSelect(sql);
+            SqlSlop.Plan.explain(SqlSlop.Plan.plan(stmt, Schema.load()))
+        } with Pager.withCache
+          with Pager.runWithFileRead(path)
+          with Fail.toResult;
+        match result {
+            case Ok(text) => Console.print(text)
+            case Err(e)   => fatal(path, e)
         }
 
     ///

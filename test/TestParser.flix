@@ -107,7 +107,7 @@ def parserCreateTableInline(): Unit \ Assert =
     Assert.assertEq(expected = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, data BLOB, flag INTEGER, untyped)",
         stmt("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, data BLOB, flag INTEGER, untyped)"));
     Assert.assertEq(expected = "CREATE TABLE t (id integer PRIMARY KEY DESC)", stmt("create table if not exists main.t (id integer primary key desc autoincrement)"));
-    Assert.assertEq(expected = "CREATE TABLE t (a int NOT NULL, b varchar(10), c decimal(10,2), d unsigned big int, e)",
+    Assert.assertEq(expected = "CREATE TABLE t (a int NOT NULL, b varchar(10) COLLATE NOCASE, c decimal(10,2), d unsigned big int, e)",
         stmt("CREATE TABLE t (a int NOT NULL DEFAULT -1, b varchar(10) DEFAULT 'x' COLLATE NOCASE UNIQUE, c decimal(10, 2) CHECK (c > 0), d unsigned big int DEFAULT (1+2), e REFERENCES u(id) ON DELETE CASCADE)"))
 
 @Test
@@ -124,7 +124,7 @@ def parserCreateTableTableConstraints(): Unit \ Assert =
 def parserCreateIndex(): Unit \ Assert =
     Assert.assertEq(expected = "CREATE INDEX IFK_TrackAlbumId ON Track (AlbumId ASC)",
         stmt("CREATE INDEX [IFK_TrackAlbumId] ON [Track] ([AlbumId])"));
-    Assert.assertEq(expected = "CREATE UNIQUE INDEX i ON t (a DESC, (b + 1) ASC) WHERE (a > 0)",
+    Assert.assertEq(expected = "CREATE UNIQUE INDEX i ON t (a DESC, (b + 1) COLLATE nocase ASC) WHERE (a > 0)",
         stmt("create unique index if not exists i on t (a desc, b + 1 collate nocase asc) where a > 0"))
 
 @Test

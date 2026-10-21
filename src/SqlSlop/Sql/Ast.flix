@@ -89,7 +89,9 @@ pub mod SqlSlop.Sql.Ast {
         // inline PRIMARY KEY, and whether it said DESC (which defeats the rowid alias)
         primaryKey = Bool,
         primaryKeyDesc = Bool,
-        notNull = Bool
+        notNull = Bool,
+        // COLLATE name, if any
+        collation = Option[String]
     }
 
     pub type alias CreateTable = {
@@ -104,8 +106,8 @@ pub mod SqlSlop.Sql.Ast {
         name = String,
         table = String,
         unique = Bool,
-        // indexed expression and ascending flag
-        columns = List[(Expr, Bool)],
+        // indexed expression, ascending flag, COLLATE name
+        columns = List[(Expr, Bool, Option[String])],
         // WHERE clause of a partial index
         partial = Option[Expr]
     }
@@ -211,7 +213,8 @@ pub mod SqlSlop.Sql.Ast {
             let ty = match c#declaredType { case Some(d) => " ${d}" case None => "" };
             let pk = if (c#primaryKey) (if (c#primaryKeyDesc) " PRIMARY KEY DESC" else " PRIMARY KEY") else "";
             let nn = if (c#notNull) " NOT NULL" else "";
-            "${ident(c#name)}${ty}${pk}${nn}"
+            let co = match c#collation { case Some(x) => " COLLATE ${x}" case None => "" };
+            "${ident(c#name)}${ty}${pk}${nn}${co}"
         }, t#columns);
         let tpk = if (List.isEmpty(t#tablePrimaryKey)) Nil else ("PRIMARY KEY (${List.map(ident, t#tablePrimaryKey) |> List.join(", ")})") :: Nil;
         let wr = if (t#withoutRowid) " WITHOUT ROWID" else "";
@@ -221,7 +224,11 @@ pub mod SqlSlop.Sql.Ast {
     /// Prints a CREATE INDEX statement in canonical form.
     ///
     pub def createIndexToSql(x: CreateIndex): String =
-        let cols = List.map(c -> "${exprToSql(fst(c))} ${if (snd(c)) "ASC" else "DESC"}", x#columns) |> List.join(", ");
+        let cols = List.map(c -> {
+            let (e, asc, co) = c;
+            let col = match co { case Some(n) => " COLLATE ${n}" case None => "" };
+            "${exprToSql(e)}${col} ${if (asc) "ASC" else "DESC"}"
+        }, x#columns) |> List.join(", ");
         let partial = match x#partial { case Some(e) => " WHERE ${exprToSql(e)}" case None => "" };
         "CREATE ${if (x#unique) "UNIQUE " else ""}INDEX ${ident(x#name)} ON ${ident(x#table)} (${cols})${partial}"
 
