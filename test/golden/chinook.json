@@ -4103,5 +4103,438 @@
     "Let There Be Rock"
    ]
   ]
+ },
+ {
+  "sql": "SELECT Name AS n FROM Artist WHERE ArtistId < 3 UNION SELECT Title FROM Album WHERE AlbumId < 3 ORDER BY n",
+  "columns": [
+   "n"
+  ],
+  "rows": [
+   [
+    "AC/DC"
+   ],
+   [
+    "Accept"
+   ],
+   [
+    "Balls to the Wall"
+   ],
+   [
+    "For Those About To Rock We Salute You"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT FirstName, LastName, 'customer' AS kind FROM Customer WHERE CustomerId <= 2 UNION ALL SELECT FirstName, LastName, 'employee' FROM Employee WHERE EmployeeId <= 2 ORDER BY kind, LastName",
+  "columns": [
+   "FirstName",
+   "LastName",
+   "kind"
+  ],
+  "rows": [
+   [
+    "Luís",
+    "Gonçalves",
+    "customer"
+   ],
+   [
+    "Leonie",
+    "Köhler",
+    "customer"
+   ],
+   [
+    "Andrew",
+    "Adams",
+    "employee"
+   ],
+   [
+    "Nancy",
+    "Edwards",
+    "employee"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ArtistId FROM Artist EXCEPT SELECT ArtistId FROM Album ORDER BY ArtistId LIMIT 5",
+  "columns": [
+   "ArtistId"
+  ],
+  "rows": [
+   [
+    25
+   ],
+   [
+    26
+   ],
+   [
+    28
+   ],
+   [
+    29
+   ],
+   [
+    30
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT GenreId FROM Track WHERE AlbumId = 1 INTERSECT SELECT GenreId FROM Track WHERE AlbumId = 2",
+  "columns": [
+   "GenreId"
+  ],
+  "rows": [
+   [
+    1
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 1 INTERSECT SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 3 ORDER BY TrackId LIMIT 5",
+  "columns": [
+   "TrackId"
+  ],
+  "rows": []
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n FROM (SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 1 EXCEPT SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 8)",
+  "columns": [
+   "n"
+  ],
+  "rows": [
+   [
+    0
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 1 EXCEPT SELECT 1",
+  "columns": [
+   "1"
+  ],
+  "rows": [
+   [
+    2
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT 2",
+  "columns": [
+   "1"
+  ],
+  "rows": [
+   [
+    1
+   ],
+   [
+    2
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) WHERE column1 = 2",
+  "columns": [
+   "column1",
+   "column2"
+  ],
+  "rows": [
+   [
+    2,
+    "b"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT column1 AS x FROM (VALUES (1), (2), (3)) ORDER BY x DESC",
+  "columns": [
+   "x"
+  ],
+  "rows": [
+   [
+    3
+   ],
+   [
+    2
+   ],
+   [
+    1
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT a.AlbumId, ar.ArtistId FROM Album a RIGHT JOIN Artist ar ON a.ArtistId = ar.ArtistId WHERE a.AlbumId IS NULL ORDER BY ar.ArtistId LIMIT 3",
+  "columns": [
+   "AlbumId",
+   "ArtistId"
+  ],
+  "rows": [
+   [
+    null,
+    25
+   ],
+   [
+    null,
+    26
+   ],
+   [
+    null,
+    28
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n FROM (SELECT AlbumId FROM Album WHERE ArtistId = 1) a FULL JOIN (SELECT AlbumId FROM Track WHERE TrackId < 20) t ON a.AlbumId = t.AlbumId",
+  "columns": [
+   "n"
+  ],
+  "rows": [
+   [
+    19
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT a.AlbumId, t.TrackId FROM (SELECT AlbumId FROM Album WHERE ArtistId = 1) a FULL JOIN (SELECT TrackId, AlbumId FROM Track WHERE TrackId IN (1, 6, 100)) t ON a.AlbumId = t.AlbumId ORDER BY a.AlbumId, t.TrackId",
+  "columns": [
+   "AlbumId",
+   "TrackId"
+  ],
+  "rows": [
+   [
+    null,
+    100
+   ],
+   [
+    1,
+    1
+   ],
+   [
+    1,
+    6
+   ],
+   [
+    4,
+    null
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ar.Name, COUNT(al.AlbumId) AS n FROM Album al RIGHT JOIN Artist ar ON al.ArtistId = ar.ArtistId GROUP BY ar.ArtistId ORDER BY n DESC, ar.Name LIMIT 3",
+  "columns": [
+   "Name",
+   "n"
+  ],
+  "rows": [
+   [
+    "Iron Maiden",
+    21
+   ],
+   [
+    "Led Zeppelin",
+    14
+   ],
+   [
+    "Deep Purple",
+    11
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT p.Name, pt.TrackId FROM PlaylistTrack pt RIGHT JOIN Playlist p ON pt.PlaylistId = p.PlaylistId AND pt.TrackId < 5 WHERE p.PlaylistId <= 3 ORDER BY p.PlaylistId, pt.TrackId",
+  "columns": [
+   "Name",
+   "TrackId"
+  ],
+  "rows": [
+   [
+    "Music",
+    1
+   ],
+   [
+    "Music",
+    2
+   ],
+   [
+    "Music",
+    3
+   ],
+   [
+    "Music",
+    4
+   ],
+   [
+    "Movies",
+    null
+   ],
+   [
+    "TV Shows",
+    null
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT typeof(x) AS t, COUNT(*) AS n FROM (SELECT ArtistId AS x FROM Artist WHERE ArtistId < 3 UNION SELECT '1') GROUP BY t ORDER BY t",
+  "columns": [
+   "t",
+   "n"
+  ],
+  "rows": [
+   [
+    "integer",
+    2
+   ],
+   [
+    "text",
+    1
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Genre WHERE GenreId IN (SELECT GenreId FROM Track WHERE AlbumId = 1 UNION SELECT GenreId FROM Track WHERE AlbumId = 4) ORDER BY Name",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "Rock"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT x FROM (SELECT 1 AS x UNION SELECT 2 UNION SELECT 1) ORDER BY x",
+  "columns": [
+   "x"
+  ],
+  "rows": [
+   [
+    1
+   ],
+   [
+    2
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT c.Country FROM Customer c WHERE c.CustomerId <= 5 UNION SELECT i.BillingCountry FROM Invoice i WHERE i.InvoiceId <= 5 ORDER BY 1",
+  "columns": [
+   "Country"
+  ],
+  "rows": [
+   [
+    "Belgium"
+   ],
+   [
+    "Brazil"
+   ],
+   [
+    "Canada"
+   ],
+   [
+    "Czech Republic"
+   ],
+   [
+    "Germany"
+   ],
+   [
+    "Norway"
+   ],
+   [
+    "USA"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT al.Title, t.Name, g.Name AS genre FROM Album al JOIN Track t ON t.AlbumId = al.AlbumId RIGHT JOIN Genre g ON g.GenreId = t.GenreId WHERE al.AlbumId = 1 ORDER BY t.TrackId",
+  "columns": [
+   "Title",
+   "Name",
+   "genre"
+  ],
+  "rows": [
+   [
+    "For Those About To Rock We Salute You",
+    "For Those About To Rock (We Salute You)",
+    "Rock"
+   ],
+   [
+    "For Those About To Rock We Salute You",
+    "Put The Finger On You",
+    "Rock"
+   ],
+   [
+    "For Those About To Rock We Salute You",
+    "Let's Get It Up",
+    "Rock"
+   ],
+   [
+    "For Those About To Rock We Salute You",
+    "Inject The Venom",
+    "Rock"
+   ],
+   [
+    "For Those About To Rock We Salute You",
+    "Snowballed",
+    "Rock"
+   ],
+   [
+    "For Those About To Rock We Salute You",
+    "Evil Walks",
+    "Rock"
+   ],
+   [
+    "For Those About To Rock We Salute You",
+    "C.O.D.",
+    "Rock"
+   ],
+   [
+    "For Those About To Rock We Salute You",
+    "Breaking The Rules",
+    "Rock"
+   ],
+   [
+    "For Those About To Rock We Salute You",
+    "Night Of The Long Knives",
+    "Rock"
+   ],
+   [
+    "For Those About To Rock We Salute You",
+    "Spellbound",
+    "Rock"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT g.Name, t.TrackId FROM Album al JOIN Track t ON t.AlbumId = al.AlbumId AND al.ArtistId = 1 RIGHT JOIN Genre g ON g.GenreId = t.GenreId WHERE g.GenreId >= 24 ORDER BY g.GenreId, t.TrackId",
+  "columns": [
+   "Name",
+   "TrackId"
+  ],
+  "rows": [
+   [
+    "Classical",
+    null
+   ],
+   [
+    "Opera",
+    null
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT EmployeeId FROM Employee WHERE ReportsTo IS NULL UNION ALL SELECT EmployeeId FROM Employee WHERE ReportsTo = 1 ORDER BY EmployeeId",
+  "columns": [
+   "EmployeeId"
+  ],
+  "rows": [
+   [
+    1
+   ],
+   [
+    2
+   ],
+   [
+    6
+   ]
+  ]
  }
 ]

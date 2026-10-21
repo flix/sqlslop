@@ -19,6 +19,8 @@ pub mod SqlSlop.Plan {
     use SqlSlop.SqlError.SqlError
     use SqlSlop.Sql.Ast
     use SqlSlop.Sql.Ast.BinOp
+    use SqlSlop.Sql.Ast.CompoundOp
+    use SqlSlop.Sql.Ast.CompoundTerm
     use SqlSlop.Sql.Ast.Expr
     use SqlSlop.Sql.Ast.JoinKind
     use SqlSlop.Sql.Ast.ResultColumn
@@ -39,6 +41,11 @@ pub mod SqlSlop.Plan {
         // left input, right relation, join kind, ON predicate over the combined row,
         // and the access path into the right relation (expressions over the left row).
         case NestedLoop(Plan, Relation, JoinKind, Option[BExpr], Access)
+        // RIGHT (and, with the flag, FULL) outer join: left input and its width,
+        // right relation, FULL flag, ON predicate. Drives from the right side.
+        case RightLoop(Plan, Int32, Relation, Bool, Option[BExpr])
+        // set operation between two plans with the same width
+        case Compound(Plan, CompoundOp, Plan)
         // input, input width, group keys, aggregates; output = representative row ++ aggregate values
         case Aggregate(Plan, Int32, List[BExpr], List[AggSpec])
         // keys with ascending flags
@@ -140,7 +147,57 @@ pub mod SqlSlop.Plan {
     /// Plans a query nested in the enclosing levels `outers`, whose rows form
     /// an environment of `envWidth` slots at run time.
     ///
-    def planIn(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32): Query \ Fail = region rc {
+    def planIn(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32): Query \ Fail =
+        if (List.isEmpty(s#compounds)) planCore(s, entries, outers, envWidth) else planCompound(s, entries, outers, envWidth)
+
+    ///
+    /// Plans a compound SELECT: each core separately, combined left to
+    /// right, then ORDER BY (over the result columns only) and LIMIT.
+    ///
+    def planCompound(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32): Query \ Fail =
+        let bare = { distinct = s#distinct, columns = s#columns, source = s#source, filter = s#filter, groupBy = s#groupBy,
+                     having = s#having, orderBy = Nil, limit = None, offset = None, compounds = Nil };
+        let first = planCore(bare, entries, outers, envWidth);
+        let n = Vector.length(first#columns);
+        let combined = List.foldLeft((acc, term) -> match term {
+            case CompoundTerm.Term(op, q) =>
+                let right = planIn(q, entries, outers, envWidth);
+                if (Vector.length(right#columns) != n)
+                    Fail.fail(SqlError.Runtime("SELECTs to the left and right of ${compoundName(op)} do not have the same number of result columns"))
+                else Plan.Compound(acc, op, right#plan)
+        }, first#plan, s#compounds);
+        // ORDER BY may name result columns (by alias, name or number) but nothing else
+        let resultScope = {
+            tables = ({ tableName = "", asName = None, columns = Vector.zip(first#columns, first#affinities), offset = 0, width = n,
+                        rowidSlot = None, indexes = Nil, relation = Relation.Derived(combined, n), hidden = Nil }) :: Nil,
+            width = n, outers = outers, envWidth = envWidth };
+        let projection = Vector.toList(Vector.mapWithIndex((i, aff) -> BExpr.Col(i, aff), first#affinities));
+        let aliases = Vector.toList(Vector.mapWithIndex((i, name) -> (String.toLowerCase(name), BExpr.Col(i, Vector.get(i, first#affinities))), first#columns));
+        let orderBy = List.map(o -> match resolveAlias(fst(o), aliases, projection) {
+            case Some(b) => (b, snd(o))
+            case None => match fst(o) {
+                case Expr.Column(None, _) => (bindExpr(fst(o), resultScope, None, entries), snd(o))
+                case _ => Fail.fail(SqlError.Runtime("ORDER BY term does not match any column in the result set"))
+            }
+        }, s#orderBy);
+        let noScope = { tables = Nil, width = 0, outers = outers, envWidth = envWidth };
+        let limit = Option.map(e -> bindExpr(e, noScope, None, entries), s#limit);
+        let offset = Option.map(e -> bindExpr(e, noScope, None, entries), s#offset);
+        let sorted = if (List.isEmpty(orderBy)) combined else Plan.Sort(combined, orderBy);
+        let limited = if (Option.isEmpty(limit) and Option.isEmpty(offset)) sorted else Plan.Limit(sorted, limit, offset);
+        { plan = limited, columns = first#columns, affinities = first#affinities }
+
+    def compoundName(op: CompoundOp): String = match op {
+        case CompoundOp.Union     => "UNION"
+        case CompoundOp.UnionAll  => "UNION ALL"
+        case CompoundOp.Intersect => "INTERSECT"
+        case CompoundOp.Except    => "EXCEPT"
+    }
+
+    ///
+    /// Plans one SELECT core (no set operations).
+    ///
+    def planCore(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32): Query \ Fail = region rc {
         // FROM: tables and their slot ranges
         let scopeOf = (tables, width) -> { tables = tables, width = width, outers = outers, envWidth = envWidth };
         let (scope, firstTable, joinScopes) = match s#source {
@@ -165,14 +222,25 @@ pub mod SqlSlop.Plan {
         // WHERE, split into conjuncts and placed as early as possible
         let filter = Option.map(e -> bindExpr(e, scope, None, entries), s#filter);
         let conjs = Option.map(conjuncts, filter) |> Option.getWithDefault(Nil);
+        // Where each conjunct is evaluated: the first point at which all its
+        // slots exist, but never below a RIGHT/FULL join (which null-extends
+        // its left side), nor into the ON of a LEFT join's right side.
+        let indexed = List.zipWithIndex(joinScopes) |> List.map(p -> (fst(p) + 1, snd(p)));
+        let lastOuter = List.foldLeft((acc, p) -> { let (k, (j, _, _)) = p; if (j#kind == JoinKind.Right or j#kind == JoinKind.Full) k else acc }, 0, indexed);
+        let natural = c -> {
+            let m = maxSlot(c);
+            List.foldLeft((acc, p) -> { let (k, (_, sc, _)) = p; if (m >= sc#offset and m < sc#offset + sc#width) k else acc }, 0, indexed)
+        };
+        let position = c -> Int32.max(natural(c), lastOuter);
         let source = match firstTable {
             case None => Plan.Single
             case Some(first) =>
-                let mine = List.filter(c -> maxSlot(c) < first#width, conjs);
+                let mine = List.filter(c -> position(c) == 0, conjs);
                 withFilter(Plan.Scan(first#relation, chooseAccess(first, mine)), mine)
         };
-        let joined = List.foldLeft((acc, js) -> {
+        let joined = List.foldLeft((acc, kjs) -> {
             let (plan0, scopeSoFar) = acc;
+            let (k, js) = kjs;
             let (j, sc, shared) = js;
             let scopeHere = scopeOf(List.append(scopeSoFar#tables, sc :: Nil), scopeSoFar#width + sc#width);
             // USING / NATURAL: equalities between the leftmost column of that name and the right one
@@ -181,18 +249,24 @@ pub mod SqlSlop.Plan {
                 case _ => Fail.fail(SqlError.Runtime("cannot join using column ${name} - column not present in both tables"))
             }, shared);
             let on = Option.map(e -> bindExpr(e, scopeHere, None, entries), j#on);
-            let off = sc#offset;
-            let mine = List.filter(c -> maxSlot(c) >= off and maxSlot(c) < off + sc#width, conjs);
+            let here = List.filter(c -> position(c) == k, conjs);
             let onConjs = List.append(Option.map(conjuncts, on) |> Option.getWithDefault(Nil), usingConjs);
             let plan1 = match j#kind {
                 case JoinKind.Left =>
-                    withFilter(Plan.NestedLoop(plan0, sc#relation, JoinKind.Left, conjoin(onConjs), chooseAccess(sc, onConjs)), mine)
+                    withFilter(Plan.NestedLoop(plan0, sc#relation, JoinKind.Left, conjoin(onConjs), chooseAccess(sc, onConjs)), here)
+                case JoinKind.Right =>
+                    withFilter(Plan.RightLoop(plan0, scopeSoFar#width, sc#relation, false, conjoin(onConjs)), here)
+                case JoinKind.Full =>
+                    withFilter(Plan.RightLoop(plan0, scopeSoFar#width, sc#relation, true, conjoin(onConjs)), here)
                 case kind =>
-                    let all = List.append(onConjs, mine);
-                    Plan.NestedLoop(plan0, sc#relation, kind, conjoin(all), chooseAccess(sc, all))
+                    // conjuncts whose natural place is this join go into ON; ones held back by an outer join stay a filter
+                    let intoOn = List.filter(c -> natural(c) == k, here);
+                    let after = List.filter(c -> natural(c) != k, here);
+                    let all = List.append(onConjs, intoOn);
+                    withFilter(Plan.NestedLoop(plan0, sc#relation, kind, conjoin(all), chooseAccess(sc, all)), after)
             };
             (plan1, scopeHere)
-        }, (source, scopeOf(Option.toList(firstTable), Option.map(f -> f#width, firstTable) |> Option.getWithDefault(0))), joinScopes);
+        }, (source, scopeOf(Option.toList(firstTable), Option.map(f -> f#width, firstTable) |> Option.getWithDefault(0))), indexed);
         let (filtered, _) = joined;
         // conjuncts that reference no table at all (e.g. WHERE 0) when there is no FROM
         let filtered1 = match firstTable {
@@ -376,6 +450,12 @@ pub mod SqlSlop.Plan {
                     List.append(lines(c, depth + 1), List.append(lines(sub, depth + 1), "${pad}${kindName(kind)} JOIN SCAN SUBQUERY" :: Nil))
                 case Plan.NestedLoop(c, rel, kind, _, a) =>
                     List.append(lines(c, depth + 1), "${pad}${kindName(kind)} JOIN ${describeAccess(rel, a)}" :: Nil)
+                case Plan.RightLoop(c, _, Relation.Derived(sub, _), full, _) =>
+                    List.append(lines(c, depth + 1), List.append(lines(sub, depth + 1), "${pad}${if (full) "FULL" else "RIGHT"} JOIN SCAN SUBQUERY" :: Nil))
+                case Plan.RightLoop(c, _, rel, full, _) =>
+                    List.append(lines(c, depth + 1), "${pad}${if (full) "FULL" else "RIGHT"} JOIN ${describeAccess(rel, Access.Full)}" :: Nil)
+                case Plan.Compound(a, op, b) =>
+                    List.append(lines(a, depth + 1), List.append(lines(b, depth + 1), "${pad}${compoundName(op)}" :: Nil))
                 case Plan.Aggregate(c, _, keys, specs) =>
                     List.append(lines(c, depth + 1), "${pad}AGGREGATE ${List.length(specs)} functions GROUP BY ${List.length(keys)} keys" :: Nil)
                 case Plan.Sort(c, keys) => List.append(lines(c, depth + 1), "${pad}SORT BY ${List.length(keys)} keys" :: Nil)
@@ -390,6 +470,8 @@ pub mod SqlSlop.Plan {
         case JoinKind.Inner => "INNER"
         case JoinKind.Left  => "LEFT"
         case JoinKind.Cross => "CROSS"
+        case JoinKind.Right => "RIGHT"
+        case JoinKind.Full  => "FULL"
     }
 
     def describeAccess(rel: Relation, a: Access): String = match (rel, a) {
@@ -444,6 +526,82 @@ pub mod SqlSlop.Plan {
     }
 
     ///
+    /// The outcome of preparing one subquery: the rows of an uncorrelated
+    /// one, evaluated once, or the prepared plan of a correlated one.
+    ///
+    pub enum Prepared {
+        case Rows(List[Vector[Value]])
+        case Sub(Plan)
+    }
+
+    ///
+    /// Rebuilds an expression with `f` applied to its immediate children
+    /// (subquery plans are not children).
+    ///
+    pub def mapExprChildren(e: BExpr, f: BExpr -> BExpr \ ef): BExpr \ ef = match e {
+        case BExpr.Lit(_)                  => e
+        case BExpr.Col(_, _)               => e
+        case BExpr.Env(_, _)               => e
+        case BExpr.Unary(op, a)            => BExpr.Unary(op, f(a))
+        case BExpr.Binary(op, a, b)        => BExpr.Binary(op, f(a), f(b))
+        case BExpr.Like(n, a, b, esc)      => BExpr.Like(n, f(a), f(b), Option.map(f, esc))
+        case BExpr.In(n, a, xs)            => BExpr.In(n, f(a), List.map(f, xs))
+        case BExpr.Between(n, a, l, h)     => BExpr.Between(n, f(a), f(l), f(h))
+        case BExpr.Case(b, ws, els)        => BExpr.Case(Option.map(f, b), List.map(w -> (f(fst(w)), f(snd(w))), ws), Option.map(f, els))
+        case BExpr.Cast(a, aff)            => BExpr.Cast(f(a), aff)
+        case BExpr.Call(name, args)        => BExpr.Call(name, List.map(f, args))
+        case BExpr.InSet(n, a, aff, vs)    => BExpr.InSet(n, f(a), aff, vs)
+        case BExpr.InSub(n, a, sub, aff, r) => BExpr.InSub(n, f(a), sub, aff, r)
+        case BExpr.ExistsSub(_, _, _)      => e
+        case BExpr.ScalarSub(_, _)         => e
+    }
+
+    ///
+    /// Visits every subquery of an expression in a fixed order (children
+    /// first), replacing each node by `f`'s outcome for its plan.
+    ///
+    def walkSubqueries(e: BExpr, f: Plan -> Prepared \ ef): BExpr \ ef =
+        let e1 = mapExprChildren(e, x -> walkSubqueries(x, f));
+        match e1 {
+            case BExpr.InSub(neg, a, sub, aff, r) => match f(sub) {
+                case Prepared.Rows(rows) => BExpr.InSet(neg, a, aff, firstColumn(rows))
+                case Prepared.Sub(q)     => BExpr.InSub(neg, a, q, aff, r)
+            }
+            case BExpr.ExistsSub(neg, sub, r) => match f(sub) {
+                case Prepared.Rows(rows) => BExpr.Lit(SqlSlop.Eval.ofBool(not List.isEmpty(rows) != neg))
+                case Prepared.Sub(q)     => BExpr.ExistsSub(neg, q, r)
+            }
+            case BExpr.ScalarSub(sub, r) => match f(sub) {
+                case Prepared.Rows(rows) => BExpr.Lit(match firstColumn(rows) { case v :: _ => v case Nil => Value.Null })
+                case Prepared.Sub(q)     => BExpr.ScalarSub(q, r)
+            }
+            case other => other
+        }
+
+    def firstColumn(rows: List[Vector[Value]]): List[Value] =
+        List.map(row -> if (Vector.length(row) > 0) Vector.get(0, row) else Value.Null, rows)
+
+    ///
+    /// The subquery plans of a plan, in the order `replaceSubqueries` expects.
+    ///
+    pub def subqueryPlans(p: Plan): List[Plan] = region rc {
+        let acc = MutList.empty(rc);
+        let _ = mapExprs(p, e -> walkSubqueries(e, sub -> { MutList.push(sub, acc); Prepared.Sub(sub) }));
+        MutList.toList(acc)
+    }
+
+    ///
+    /// Replaces the subqueries of a plan, in `subqueryPlans` order, by their outcomes.
+    ///
+    pub def replaceSubqueries(p: Plan, prepared: List[Prepared]): Plan = region rc {
+        let rest = Ref.fresh(rc, prepared);
+        mapExprs(p, e -> walkSubqueries(e, _ -> match Ref.get(rest) {
+            case x :: more => { Ref.put(more, rest); x }
+            case Nil       => bug!("subquery count mismatch while preparing a plan")
+        }))
+    }
+
+    ///
     /// Applies `f` to every expression of a plan, including the plans of
     /// derived relations. Subquery plans inside expressions are `f`'s business.
     ///
@@ -463,6 +621,8 @@ pub mod SqlSlop.Plan {
             case Plan.Scan(r, a) => Plan.Scan(rel(r), acc(a))
             case Plan.Filter(c, e) => Plan.Filter(mapExprs(c, f), f(e))
             case Plan.NestedLoop(c, r, k, on, a) => Plan.NestedLoop(mapExprs(c, f), rel(r), k, Option.map(f, on), acc(a))
+            case Plan.RightLoop(c, w, r, full, on) => Plan.RightLoop(mapExprs(c, f), w, rel(r), full, Option.map(f, on))
+            case Plan.Compound(a, op, b) => Plan.Compound(mapExprs(a, f), op, mapExprs(b, f))
             case Plan.Aggregate(c, w, keys, specs) =>
                 Plan.Aggregate(mapExprs(c, f), w, List.map(f, keys),
                     List.map(sp -> { name = sp#name, arg = Option.map(f, sp#arg), distinct = sp#distinct, separator = Option.map(f, sp#separator) }, specs))

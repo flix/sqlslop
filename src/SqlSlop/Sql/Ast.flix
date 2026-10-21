@@ -80,6 +80,22 @@ pub mod SqlSlop.Sql.Ast {
         case Inner
         case Left
         case Cross
+        case Right
+        case Full
+    }
+
+    pub enum CompoundOp with Eq, ToString {
+        case Union
+        case UnionAll
+        case Intersect
+        case Except
+    }
+
+    ///
+    /// A further SELECT combined with the ones before it by a set operator.
+    ///
+    pub enum CompoundTerm {
+        case Term(CompoundOp, Select)
     }
 
     // `usingCols` lists the columns of a USING clause; `natural` marks NATURAL JOIN.
@@ -92,10 +108,12 @@ pub mod SqlSlop.Sql.Ast {
         filter = Option[Expr],
         groupBy = List[Expr],
         having = Option[Expr],
-        // expression and ascending flag
+        // expression and ascending flag; on a compound, applies to the whole
         orderBy = List[(Expr, Bool)],
         limit = Option[Expr],
-        offset = Option[Expr]
+        offset = Option[Expr],
+        // set operations with further SELECTs, left to right
+        compounds = List[CompoundTerm]
     }
 
     pub type alias ColumnDef = {
@@ -218,7 +236,13 @@ pub mod SqlSlop.Sql.Ast {
             case None => ""
             case Some((t, joins)) =>
                 let js = List.map(j -> {
-                    let kind = match j#kind { case JoinKind.Inner => "JOIN" case JoinKind.Left => "LEFT JOIN" case JoinKind.Cross => "CROSS JOIN" };
+                    let kind = match j#kind {
+                        case JoinKind.Inner => "JOIN"
+                        case JoinKind.Left  => "LEFT JOIN"
+                        case JoinKind.Cross => "CROSS JOIN"
+                        case JoinKind.Right => "RIGHT JOIN"
+                        case JoinKind.Full  => "FULL JOIN"
+                    };
                     let natural = if (j#natural) "NATURAL " else "";
                     let on = match j#on { case Some(e) => " ON ${exprToSql(e)}" case None => "" };
                     let using = if (List.isEmpty(j#usingCols)) "" else " USING (${List.map(ident, j#usingCols) |> List.join(", ")})";
@@ -233,7 +257,17 @@ pub mod SqlSlop.Sql.Ast {
             " ORDER BY " + (List.map(o -> "${exprToSql(fst(o))} ${if (snd(o)) "ASC" else "DESC"}", s#orderBy) |> List.join(", "));
         let limit = match s#limit { case Some(e) => " LIMIT ${exprToSql(e)}" case None => "" };
         let offset = match s#offset { case Some(e) => " OFFSET ${exprToSql(e)}" case None => "" };
-        "SELECT ${if (s#distinct) "DISTINCT " else ""}${cols}${source}${filter}${group}${having}${order}${limit}${offset}"
+        let compounds = List.map(t -> match t {
+            case CompoundTerm.Term(op, q) =>
+                let word = match op {
+                    case CompoundOp.Union     => "UNION"
+                    case CompoundOp.UnionAll  => "UNION ALL"
+                    case CompoundOp.Intersect => "INTERSECT"
+                    case CompoundOp.Except    => "EXCEPT"
+                };
+                " ${word} ${selectToSql(q)}"
+        }, s#compounds) |> List.join("");
+        "SELECT ${if (s#distinct) "DISTINCT " else ""}${cols}${source}${filter}${group}${having}${compounds}${order}${limit}${offset}"
 
     ///
     /// Prints a CREATE TABLE statement in canonical form (constraints other

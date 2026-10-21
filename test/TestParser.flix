@@ -97,6 +97,16 @@ def parserJoins(): Unit \ Assert =
     Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from a join b on a.id = b.id using (id)")))
 
 @Test
+def parserCompoundsAndValues(): Unit \ Assert =
+    Assert.assertEq(expected = "SELECT 1 UNION ALL SELECT 2 EXCEPT SELECT 3 ORDER BY 1 ASC LIMIT 5", stmt("select 1 union all select 2 except select 3 order by 1 limit 5"));
+    Assert.assertEq(expected = "SELECT a FROM t INTERSECT SELECT b FROM u WHERE (b > 1)", stmt("select a from t intersect select b from u where b > 1"));
+    Assert.assertEq(expected = "SELECT 1 AS column1, 'a' AS column2 UNION ALL SELECT 2 AS column1, 'b' AS column2", stmt("VALUES (1, 'a'), (2, 'b')"));
+    Assert.assertEq(expected = "SELECT * FROM (SELECT 1 AS column1 UNION ALL SELECT 2 AS column1) AS v", stmt("select * from (values (1), (2)) v"));
+    Assert.assertEq(expected = "SELECT * FROM a RIGHT JOIN b ON (a.id = b.id) FULL JOIN c USING (id)", stmt("select * from a right outer join b on a.id = b.id full join c using (id)"));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("values (1, 2), (3)")));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select 1 order by 1 union select 2")))
+
+@Test
 def parserSubqueryExpressions(): Unit \ Assert =
     Assert.assertEq(expected = "(a IN (SELECT x FROM t))", expr("a in (select x from t)"));
     Assert.assertEq(expected = "(a NOT IN (SELECT x FROM t WHERE (y = 1)))", expr("a not in (select x from t where y = 1)"));

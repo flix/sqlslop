@@ -11,6 +11,8 @@ pub mod SqlSlop.Sql.Parser {
     use SqlSlop.SqlError.SqlError
     use SqlSlop.Sql.Ast.BinOp
     use SqlSlop.Sql.Ast.ColumnDef
+    use SqlSlop.Sql.Ast.CompoundOp
+    use SqlSlop.Sql.Ast.CompoundTerm
     use SqlSlop.Sql.Ast.CreateIndex
     use SqlSlop.Sql.Ast.CreateTable
     use SqlSlop.Sql.Ast.CreateView
@@ -26,6 +28,7 @@ pub mod SqlSlop.Sql.Parser {
     use SqlSlop.Sql.Cursor
     use SqlSlop.Sql.Cursor.Cursor
     use SqlSlop.Sql.Lexer
+    use SqlSlop.Sql.Ast
     use SqlSlop.Sql.Token
     use SqlSlop.Sql.Token.Token
     use SqlSlop.Value.Value
@@ -113,29 +116,80 @@ pub mod SqlSlop.Sql.Parser {
     // ---- statements ----------------------------------------------------
 
     def statement(): Stmt \ {Cursor, Fail} =
-        if (peekIs("SELECT")) Stmt.Select(selectStmt())
+        if (peekIs("SELECT") or peekIs("VALUES")) Stmt.Select(selectStmt())
         else if (peekIs("CREATE")) create()
         else failHere("expected SELECT or CREATE, found ${Token.describe(Cursor.peek())}")
 
+    ///
+    /// A full SELECT: one or more cores joined by set operators, then the
+    /// ORDER BY and LIMIT that apply to the whole.
+    ///
     def selectStmt(): Select \ {Cursor, Fail} =
-        expect("SELECT");
-        let distinct = accept("DISTINCT");
-        let _ = accept("ALL");
-        let columns = commaList(resultColumn);
-        let source = if (accept("FROM")) Some((tableRef(), joins(Nil))) else None;
-        let filter = if (accept("WHERE")) Some(expr()) else None;
-        let groupBy = if (accept("GROUP")) { expect("BY"); commaList(expr) } else Nil;
-        let having = if (accept("HAVING")) Some(expr()) else None;
+        let (first, firstTerms) = selectCore();
+        def more(acc) = {
+            let op =
+                if (accept("UNION")) Some(if (accept("ALL")) CompoundOp.UnionAll else CompoundOp.Union)
+                else if (accept("INTERSECT")) Some(CompoundOp.Intersect)
+                else if (accept("EXCEPT")) Some(CompoundOp.Except)
+                else None;
+            match op {
+                case None => List.reverse(acc)
+                case Some(o) =>
+                    let (core, terms) = selectCore();
+                    if (not List.isEmpty(core#compounds)) failHere("unexpected nested compound")
+                    else more(List.append(List.reverse(terms), CompoundTerm.Term(o, core) :: acc))
+            }
+        };
+        let terms = List.append(firstTerms, more(Nil));
         let orderBy = if (accept("ORDER")) { expect("BY"); commaList(orderingTerm) } else Nil;
         let (limit, offset) =
             if (accept("LIMIT")) {
-                let first = expr();
-                if (accept("OFFSET")) (Some(first), Some(expr()))
-                else if (acceptSym(",")) { let count = expr(); (Some(count), Some(first)) }
-                else (Some(first), None)
+                let firstE = expr();
+                if (accept("OFFSET")) (Some(firstE), Some(expr()))
+                else if (acceptSym(",")) { let count = expr(); (Some(count), Some(firstE)) }
+                else (Some(firstE), None)
             } else (None, None);
-        { distinct = distinct, columns = columns, source = source, filter = filter, groupBy = groupBy,
-          having = having, orderBy = orderBy, limit = limit, offset = offset }
+        { distinct = first#distinct, columns = first#columns, source = first#source, filter = first#filter, groupBy = first#groupBy,
+          having = first#having, orderBy = orderBy, limit = limit, offset = offset, compounds = terms }
+
+    ///
+    /// One SELECT core (no ORDER BY / LIMIT), or a VALUES list desugared to
+    /// a one-row SELECT with columns `column1..n` plus UNION ALL terms for
+    /// the remaining rows. Returns the core and those extra terms.
+    ///
+    def selectCore(): (Select, List[CompoundTerm]) \ {Cursor, Fail} =
+        if (accept("VALUES")) {
+            let rows = commaList(() -> {
+                expectSym("(");
+                let es = commaList(expr);
+                expectSym(")");
+                es
+            });
+            let n = match List.head(rows) { case Some(r) => List.length(r) case None => 0 };
+            let toSelect = es -> {
+                if (List.length(es) != n) failHere("all VALUES must have the same number of terms")
+                else {
+                    let cols = List.mapWithIndex((i, e) -> ResultColumn.Col(e, Some("column${i + 1}"), Ast.exprToSql(e)), es);
+                    { distinct = false, columns = cols, source = None, filter = None, groupBy = Nil, having = None,
+                      orderBy = Nil, limit = None, offset = None, compounds = Nil }
+                }
+            };
+            match rows {
+                case Nil => failHere("expected a row after VALUES")
+                case r :: rest => (toSelect(r), List.map(es -> CompoundTerm.Term(CompoundOp.UnionAll, toSelect(es)), rest))
+            }
+        } else {
+            expect("SELECT");
+            let distinct = accept("DISTINCT");
+            let _ = accept("ALL");
+            let columns = commaList(resultColumn);
+            let source = if (accept("FROM")) Some((tableRef(), joins(Nil))) else None;
+            let filter = if (accept("WHERE")) Some(expr()) else None;
+            let groupBy = if (accept("GROUP")) { expect("BY"); commaList(expr) } else Nil;
+            let having = if (accept("HAVING")) Some(expr()) else None;
+            ({ distinct = distinct, columns = columns, source = source, filter = filter, groupBy = groupBy,
+               having = having, orderBy = Nil, limit = None, offset = None, compounds = Nil }, Nil)
+        }
 
     def resultColumn(): ResultColumn \ {Cursor, Fail} =
         if (acceptSym("*")) ResultColumn.AllOf(None)
@@ -161,7 +215,7 @@ pub mod SqlSlop.Sql.Parser {
     def tableRef(): TableRef \ {Cursor, Fail} =
         let source =
             if (acceptSym("(")) {
-                if (peekIs("SELECT")) {
+                if (peekIs("SELECT") or peekIs("VALUES")) {
                     let q = selectStmt();
                     expectSym(")");
                     TableSource.Derived(q)
@@ -179,6 +233,8 @@ pub mod SqlSlop.Sql.Parser {
             let natural = accept("NATURAL");
             let kind =
                 if (accept("LEFT")) { let _ = accept("OUTER"); Some(JoinKind.Left) }
+                else if (accept("RIGHT")) { let _ = accept("OUTER"); Some(JoinKind.Right) }
+                else if (accept("FULL")) { let _ = accept("OUTER"); Some(JoinKind.Full) }
                 else if (accept("INNER")) Some(JoinKind.Inner)
                 else if (accept("CROSS")) Some(JoinKind.Cross)
                 else if (peekIs("JOIN")) Some(JoinKind.Inner)

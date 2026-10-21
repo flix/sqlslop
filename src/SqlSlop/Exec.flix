@@ -25,6 +25,7 @@ pub mod SqlSlop.Exec {
     use SqlSlop.Schema.Table
     use SqlSlop.SqlError.SqlError
     use SqlSlop.Sql.Ast.BinOp
+    use SqlSlop.Sql.Ast.CompoundOp
     use SqlSlop.Sql.Ast.JoinKind
     use SqlSlop.Sql.Ast.UnOp
     use SqlSlop.Sql.Parser
@@ -57,40 +58,31 @@ pub mod SqlSlop.Exec {
     ///
     /// Runs a planned query and collects its rows.
     ///
-    pub def runQuery(q: Query): List[Row] \ {Pager, Fail} =
-        let prepared = prepare(q#plan);
-        Emit.collect(() -> execute(prepared, Vector#{}))
+    pub def runQuery(q: Query): List[Row] \ {Pager, Fail} = runPlan(prepare(q#plan), Vector#{})
+
+    ///
+    /// Runs a plan in an environment and collects its rows. Kept small and
+    /// separate: it holds the one closure that calls `execute`.
+    ///
+    def runPlan(p: Plan, env: Row): List[Row] \ {Pager, Fail} = Emit.collect(() -> execute(p, env))
 
     ///
     /// Evaluates every uncorrelated subquery once and replaces it by its
     /// value: `IN (SELECT …)` becomes a value set, `EXISTS` a 0/1 literal and
-    /// a scalar subquery its value. Correlated subqueries stay and run per row.
+    /// a scalar subquery its value. Correlated subqueries are prepared
+    /// recursively and stay, running per row. Three passes: list the
+    /// subqueries (pure), evaluate (effectful, one small loop), substitute
+    /// (pure), so no large effectful recursion is generated.
     ///
-    pub def prepare(p: Plan): Plan \ {Pager, Fail} = Plan.mapExprs(p, prepareExpr)
+    pub def prepare(p: Plan): Plan \ {Pager, Fail} =
+        let subs = Plan.subqueryPlans(p);
+        let prepared = List.map(sub -> {
+            let ready = prepare(sub);
+            if (Plan.isUncorrelated(sub)) Plan.Prepared.Rows(runPlan(ready, Vector#{})) else Plan.Prepared.Sub(ready)
+        }, subs);
+        Plan.replaceSubqueries(p, prepared)
 
-    def prepareExpr(e: BExpr): BExpr \ {Pager, Fail} =
-        let go = prepareExpr;
-        match e {
-            case BExpr.InSub(neg, a, sub, aff, r) =>
-                if (Plan.isUncorrelated(sub)) BExpr.InSet(neg, go(a), aff, List.map(row -> Vector.get(0, row), Emit.collect(() -> execute(prepare(sub), Vector#{}))))
-                else BExpr.InSub(neg, go(a), prepare(sub), aff, r)
-            case BExpr.ExistsSub(neg, sub, r) =>
-                if (Plan.isUncorrelated(sub)) BExpr.Lit(Eval.ofBool(not List.isEmpty(Emit.collect(() -> execute(prepare(sub), Vector#{}))) != neg))
-                else BExpr.ExistsSub(neg, prepare(sub), r)
-            case BExpr.ScalarSub(sub, r) =>
-                if (Plan.isUncorrelated(sub)) BExpr.Lit(firstValue(Emit.collect(() -> execute(prepare(sub), Vector#{}))))
-                else BExpr.ScalarSub(prepare(sub), r)
-            case BExpr.Unary(op, a) => BExpr.Unary(op, go(a))
-            case BExpr.Binary(op, a, b) => BExpr.Binary(op, go(a), go(b))
-            case BExpr.Like(n, a, b, esc) => BExpr.Like(n, go(a), go(b), Option.map(go, esc))
-            case BExpr.In(n, a, xs) => BExpr.In(n, go(a), List.map(go, xs))
-            case BExpr.Between(n, a, l, h) => BExpr.Between(n, go(a), go(l), go(h))
-            case BExpr.Case(b, ws, els) => BExpr.Case(Option.map(go, b), List.map(w -> (go(fst(w)), go(snd(w))), ws), Option.map(go, els))
-            case BExpr.Cast(a, aff) => BExpr.Cast(go(a), aff)
-            case BExpr.Call(f, args) => BExpr.Call(f, List.map(go, args))
-            case BExpr.InSet(n, a, aff, vs) => BExpr.InSet(n, go(a), aff, vs)
-            case other => other
-        }
+    def firstColumn(rows: List[Row]): List[Value] = List.map(row -> if (Vector.length(row) > 0) Vector.get(0, row) else Value.Null, rows)
 
     def firstValue(rows: List[Row]): Value = match rows {
         case row :: _ => if (Vector.length(row) > 0) Vector.get(0, row) else Value.Null
@@ -100,7 +92,9 @@ pub mod SqlSlop.Exec {
     ///
     /// Runs a plan, emitting each output row. Each operator lives in its own
     /// function: the JVM limits method size and every `run … with handler`
-    /// expands to a lot of bytecode.
+    /// expands to a lot of bytecode. The UNION ALL case recurses directly,
+    /// which also keeps the inliner from copying this dispatcher (and the
+    /// operators behind it) into every closure that calls it.
     ///
     pub def execute(p: Plan, env: Row): Unit \ {Emit[Row], Pager, Fail} = match p {
         case Plan.Single                                   => Emit.emit(Vector#{})
@@ -108,6 +102,9 @@ pub mod SqlSlop.Exec {
         case Plan.Filter(child, pred)                      => execFilter(child, pred, env)
         case Plan.NestedLoop(left, rel, kind, on, Access.Full) => execNestedLoopFull(left, rel, kind, on, env)
         case Plan.NestedLoop(left, rel, kind, on, access)  => execNestedLoopKeyed(left, rel, kind, on, access, env)
+        case Plan.RightLoop(left, leftWidth, rel, full, on) => execRightLoop(left, leftWidth, rel, full, on, env)
+        case Plan.Compound(a, CompoundOp.UnionAll, b)      => { execute(a, env); execute(b, env) }
+        case Plan.Compound(a, op, b)                       => execCompound(a, op, b, env)
         case Plan.Aggregate(child, width, keys, specs)     => execAggregate(child, width, keys, specs, env)
         case Plan.Sort(child, keys)                        => execSort(child, keys, env)
         case Plan.Project(child, exprs)                    => execProject(child, exprs, env)
@@ -166,6 +163,76 @@ pub mod SqlSlop.Exec {
                 k()
             }
         }
+
+    ///
+    /// RIGHT / FULL OUTER JOIN: the left input is materialised, the right
+    /// relation drives; right rows without a match are null-extended on the
+    /// left, and for FULL the left rows that never matched follow, extended
+    /// on the right.
+    ///
+    def execRightLoop(left: Plan, leftWidth: Int32, rel: Relation, full: Bool, on: Option[BExpr], env: Row): Unit \ {Emit[Row], Pager, Fail} = region rc {
+        let buf = MutList.empty(rc);
+        run {
+            execute(left, env)
+        } with handler Emit {
+            def emit(row, k) = { MutList.push(row, buf); k() }
+        };
+        let lefts = MutList.toVector(buf);
+        let matched = Array.init(rc, _ -> false, Vector.length(lefts));
+        let leftNulls = Vector.init(_ -> Value.Null, leftWidth);
+        let rightNulls = Vector.init(_ -> Value.Null, relationWidth(rel));
+        let indices = Vector.range(0, Vector.length(lefts));
+        accessRows(rel, Access.Full, Vector#{}, env, rrow -> {
+            let any = Vector.foldLeft((acc, i) -> {
+                let row = Vector.append(Vector.get(i, lefts), rrow);
+                if (onHolds(on, row, env)) { Array.put(true, i, matched); Emit.emit(row); true } else acc
+            }, false, indices);
+            if (not any) Emit.emit(Vector.append(leftNulls, rrow)) else ()
+        });
+        if (full)
+            Vector.forEach(i -> if (Array.get(i, matched)) () else Emit.emit(Vector.append(Vector.get(i, lefts), rightNulls)), indices)
+        else ()
+    }
+
+    ///
+    /// Set operations. UNION ALL concatenates; UNION, INTERSECT and EXCEPT
+    /// produce distinct rows, compared under the comparison rules.
+    ///
+    def execCompound(a: Plan, op: CompoundOp, b: Plan, env: Row): Unit \ {Emit[Row], Pager, Fail} = match op {
+        case CompoundOp.UnionAll => { execute(a, env); execute(b, env) }
+        case CompoundOp.Union => region rc {
+            let seen = MutSet.empty(rc);
+            run {
+                execute(a, env);
+                execute(b, env)
+            } with handler Emit {
+                def emit(row, k) = {
+                    let key = Vector.map(Eval.normalizeKey, row);
+                    if (MutSet.memberOf(key, seen)) () else { MutSet.add(key, seen); Emit.emit(row) };
+                    k()
+                }
+            }
+        }
+        case _ => region rc {
+            let right = MutSet.empty(rc);
+            run {
+                execute(b, env)
+            } with handler Emit {
+                def emit(row, k) = { MutSet.add(Vector.map(Eval.normalizeKey, row), right); k() }
+            };
+            let seen = MutSet.empty(rc);
+            let keep = op == CompoundOp.Intersect;
+            run {
+                execute(a, env)
+            } with handler Emit {
+                def emit(row, k) = {
+                    let key = Vector.map(Eval.normalizeKey, row);
+                    if (MutSet.memberOf(key, right) == keep and not MutSet.memberOf(key, seen)) { MutSet.add(key, seen); Emit.emit(row) } else ();
+                    k()
+                }
+            }
+        }
+    }
 
     def execAggregate(child: Plan, width: Int32, keys: List[BExpr], specs: List[AggSpec], env: Row): Unit \ {Emit[Row], Pager, Fail} = region rc {
         let groups = MutMap.empty(rc);
@@ -489,7 +556,7 @@ pub mod SqlSlop.Exec {
         case BExpr.Cast(a, aff)            => Eval.cast(aff, eval(a, row, env))
         case BExpr.Call(f, args)           => Eval.callFunction(f, List.map(x -> eval(x, row, env), args))
         case BExpr.InSet(neg, a, aff, values) => inValues(neg, exprAffinity(a), a, row, env, Some(aff), values)
-        case BExpr.InSub(neg, a, sub, aff, _) => inValues(neg, exprAffinity(a), a, row, env, Some(aff), List.map(r -> Vector.get(0, r), subRows(sub, row, env)))
+        case BExpr.InSub(neg, a, sub, aff, _) => inValues(neg, exprAffinity(a), a, row, env, Some(aff), firstColumn(subRows(sub, row, env)))
         case BExpr.ExistsSub(neg, sub, _)  => Eval.ofBool(not List.isEmpty(subRows(sub, row, env)) != neg)
         case BExpr.ScalarSub(sub, _)       => firstValue(subRows(sub, row, env))
     }
@@ -497,8 +564,7 @@ pub mod SqlSlop.Exec {
     ///
     /// Runs a subquery with the current row appended to the environment.
     ///
-    def subRows(sub: Plan, row: Row, env: Row): List[Row] \ {Pager, Fail} =
-        Emit.collect(() -> execute(sub, Vector.append(env, row)))
+    def subRows(sub: Plan, row: Row, env: Row): List[Row] \ {Pager, Fail} = runPlan(sub, Vector.append(env, row))
 
     def evalBinary(op: BinOp, a: BExpr, b: BExpr, row: Row, env: Row): Value \ {Pager, Fail} = match op {
         case BinOp.And => match Eval.truth(eval(a, row, env)) {

@@ -157,3 +157,26 @@ SELECT ar.Name FROM Artist ar WHERE EXISTS (SELECT 1 FROM Album al WHERE al.Arti
 SELECT CustomerId FROM Customer WHERE CustomerId IN (SELECT CustomerId FROM Invoice GROUP BY CustomerId HAVING SUM(Total) > 45) ORDER BY CustomerId
 SELECT al.AlbumId, al.Title FROM Album al WHERE al.AlbumId = (SELECT t.AlbumId FROM Track t WHERE t.AlbumId = al.AlbumId ORDER BY t.Milliseconds DESC LIMIT 1) AND al.ArtistId = 1 ORDER BY al.AlbumId
 SELECT Title FROM Album WHERE ArtistId = '1' AND AlbumId IN (SELECT AlbumId FROM Track WHERE UnitPrice = '0.99') ORDER BY AlbumId
+# ---- M11: compound SELECT, VALUES, RIGHT / FULL JOIN
+SELECT Name AS n FROM Artist WHERE ArtistId < 3 UNION SELECT Title FROM Album WHERE AlbumId < 3 ORDER BY n
+SELECT FirstName, LastName, 'customer' AS kind FROM Customer WHERE CustomerId <= 2 UNION ALL SELECT FirstName, LastName, 'employee' FROM Employee WHERE EmployeeId <= 2 ORDER BY kind, LastName
+SELECT ArtistId FROM Artist EXCEPT SELECT ArtistId FROM Album ORDER BY ArtistId LIMIT 5
+SELECT GenreId FROM Track WHERE AlbumId = 1 INTERSECT SELECT GenreId FROM Track WHERE AlbumId = 2
+SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 1 INTERSECT SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 3 ORDER BY TrackId LIMIT 5
+SELECT COUNT(*) AS n FROM (SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 1 EXCEPT SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 8)
+SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 1 EXCEPT SELECT 1
+SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT 2
+SELECT * FROM (VALUES (1, 'a'), (2, 'b')) WHERE column1 = 2
+SELECT column1 AS x FROM (VALUES (1), (2), (3)) ORDER BY x DESC
+SELECT a.AlbumId, ar.ArtistId FROM Album a RIGHT JOIN Artist ar ON a.ArtistId = ar.ArtistId WHERE a.AlbumId IS NULL ORDER BY ar.ArtistId LIMIT 3
+SELECT COUNT(*) AS n FROM (SELECT AlbumId FROM Album WHERE ArtistId = 1) a FULL JOIN (SELECT AlbumId FROM Track WHERE TrackId < 20) t ON a.AlbumId = t.AlbumId
+SELECT a.AlbumId, t.TrackId FROM (SELECT AlbumId FROM Album WHERE ArtistId = 1) a FULL JOIN (SELECT TrackId, AlbumId FROM Track WHERE TrackId IN (1, 6, 100)) t ON a.AlbumId = t.AlbumId ORDER BY a.AlbumId, t.TrackId
+SELECT ar.Name, COUNT(al.AlbumId) AS n FROM Album al RIGHT JOIN Artist ar ON al.ArtistId = ar.ArtistId GROUP BY ar.ArtistId ORDER BY n DESC, ar.Name LIMIT 3
+SELECT p.Name, pt.TrackId FROM PlaylistTrack pt RIGHT JOIN Playlist p ON pt.PlaylistId = p.PlaylistId AND pt.TrackId < 5 WHERE p.PlaylistId <= 3 ORDER BY p.PlaylistId, pt.TrackId
+SELECT typeof(x) AS t, COUNT(*) AS n FROM (SELECT ArtistId AS x FROM Artist WHERE ArtistId < 3 UNION SELECT '1') GROUP BY t ORDER BY t
+SELECT Name FROM Genre WHERE GenreId IN (SELECT GenreId FROM Track WHERE AlbumId = 1 UNION SELECT GenreId FROM Track WHERE AlbumId = 4) ORDER BY Name
+SELECT x FROM (SELECT 1 AS x UNION SELECT 2 UNION SELECT 1) ORDER BY x
+SELECT c.Country FROM Customer c WHERE c.CustomerId <= 5 UNION SELECT i.BillingCountry FROM Invoice i WHERE i.InvoiceId <= 5 ORDER BY 1
+SELECT al.Title, t.Name, g.Name AS genre FROM Album al JOIN Track t ON t.AlbumId = al.AlbumId RIGHT JOIN Genre g ON g.GenreId = t.GenreId WHERE al.AlbumId = 1 ORDER BY t.TrackId
+SELECT g.Name, t.TrackId FROM Album al JOIN Track t ON t.AlbumId = al.AlbumId AND al.ArtistId = 1 RIGHT JOIN Genre g ON g.GenreId = t.GenreId WHERE g.GenreId >= 24 ORDER BY g.GenreId, t.TrackId
+SELECT EmployeeId FROM Employee WHERE ReportsTo IS NULL UNION ALL SELECT EmployeeId FROM Employee WHERE ReportsTo = 1 ORDER BY EmployeeId
