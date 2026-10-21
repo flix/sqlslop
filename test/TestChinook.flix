@@ -164,3 +164,51 @@ def chinookSeekTrack3503(): Unit \ {Assert, Fs.FileRead} =
             Assert.assertEq(expected = Some(SqlSlop.Value.Value.Text("For Those About To Rock (We Salute You)")), first);
             Assert.assertEq(expected = (None, None), (past, before))
     }
+
+///
+/// Every CREATE statement in the file parses, and every table's first
+/// column is recognised as the rowid alias through its table-level
+/// `CONSTRAINT ... PRIMARY KEY` clause, except the composite-key
+/// PlaylistTrack.
+///
+@Test
+def chinookSchemaBinding(): Unit \ {Assert, Fs.FileRead} =
+    let result = run {
+        let entries = SqlSlop.Schema.load();
+        let tables = List.map(SqlSlop.Schema.tableInfo, SqlSlop.Schema.tables(entries));
+        let indexes = List.map(SqlSlop.Schema.indexInfo, SqlSlop.Schema.indexes(entries));
+        (tables, indexes)
+    } with Pager.runWithFileRead(chinookPath())
+      with Fail.toResult;
+    match result {
+        case Err(e) => Assert.fail(SqlError.message(e))
+        case Ok((tables, indexes)) =>
+            Assert.assertEq(expected = 11, List.length(tables));
+            List.forEach(t -> {
+                let expected = if (t#name == "PlaylistTrack") None else Some(0);
+                Assert.assertEqWithMsg(expected = expected, t#rowidAlias, "rowid alias of ${t#name}")
+            }, tables);
+            match List.find(t -> t#name == "Track", tables) {
+                case None => Assert.fail("Track missing")
+                case Some(track) =>
+                    Assert.assertEq(expected = Vector#{"TrackId", "Name", "AlbumId", "MediaTypeId", "GenreId", "Composer", "Milliseconds", "Bytes", "UnitPrice"},
+                        Vector.map(c -> c#name, track#columns));
+                    Assert.assertEq(expected = Some("NUMERIC(10,2)"), (Vector.get(8, track#columns))#declaredType);
+                    Assert.assertEq(expected = SqlSlop.Schema.Affinity.NumericAffinity, (Vector.get(8, track#columns))#affinity);
+                    Assert.assertEq(expected = SqlSlop.Schema.Affinity.TextAffinity, (Vector.get(1, track#columns))#affinity);
+                    Assert.assertEq(expected = SqlSlop.Schema.Affinity.IntegerAffinity, (Vector.get(6, track#columns))#affinity);
+                    Assert.assertTrue((Vector.get(1, track#columns))#notNull);
+                    Assert.assertFalse((Vector.get(5, track#columns))#notNull)
+            };
+            Assert.assertEq(expected = 11, List.length(indexes));
+            Assert.assertEq(expected = 1, List.length(List.filter(Option.isEmpty, indexes)));
+            match List.find(i -> i#name == "IFK_TrackAlbumId", List.flatMap(Option.toList, indexes)) {
+                case None => Assert.fail("IFK_TrackAlbumId missing")
+                case Some(i) =>
+                    Assert.assertEq(expected = "Track", i#table);
+                    Assert.assertEq(expected = 428, i#rootPage);
+                    Assert.assertEq(expected = Vector#{("AlbumId", true)}, i#columns);
+                    Assert.assertFalse(i#unique);
+                    Assert.assertFalse(i#partial)
+            }
+    }

@@ -1,0 +1,566 @@
+///
+/// Recursive-descent parser for the supported subset of SQL.
+///
+/// Precedence, lowest to highest: OR; AND; NOT; comparison-level operators
+/// (=, !=, IS, IN, LIKE, BETWEEN, IS NULL); < <= > >=; + -; * / %; ||;
+/// unary + -.
+///
+pub mod SqlSlop.Sql.Parser {
+
+    use SqlSlop.Fail.Fail
+    use SqlSlop.SqlError.SqlError
+    use SqlSlop.Sql.Ast.BinOp
+    use SqlSlop.Sql.Ast.ColumnDef
+    use SqlSlop.Sql.Ast.CreateIndex
+    use SqlSlop.Sql.Ast.CreateTable
+    use SqlSlop.Sql.Ast.Expr
+    use SqlSlop.Sql.Ast.Join
+    use SqlSlop.Sql.Ast.JoinKind
+    use SqlSlop.Sql.Ast.ResultColumn
+    use SqlSlop.Sql.Ast.Select
+    use SqlSlop.Sql.Ast.Stmt
+    use SqlSlop.Sql.Ast.TableRef
+    use SqlSlop.Sql.Ast.UnOp
+    use SqlSlop.Sql.Cursor
+    use SqlSlop.Sql.Cursor.Cursor
+    use SqlSlop.Sql.Lexer
+    use SqlSlop.Sql.Token
+    use SqlSlop.Sql.Token.Token
+    use SqlSlop.Value.Value
+
+    ///
+    /// Parses one statement, optionally terminated by `;`.
+    ///
+    pub def parseStatement(sql: String): Stmt \ Fail =
+        Cursor.runWith(Lexer.tokenize(sql), () -> {
+            let s = statement();
+            let _ = acceptSym(";");
+            expectEof();
+            s
+        })
+
+    ///
+    /// Parses a SELECT statement.
+    ///
+    pub def parseSelect(sql: String): Select \ Fail = match parseStatement(sql) {
+        case Stmt.Select(s) => s
+        case _              => Fail.fail(SqlError.Parse("expected a SELECT statement", 0))
+    }
+
+    ///
+    /// Parses a stand-alone expression.
+    ///
+    pub def parseExpr(sql: String): Expr \ Fail =
+        Cursor.runWith(Lexer.tokenize(sql), () -> {
+            let e = expr();
+            expectEof();
+            e
+        })
+
+    // ---- token helpers -------------------------------------------------
+
+    def failHere(msg: String): Void \ {Cursor, Fail} = Fail.fail(SqlError.Parse(msg, Cursor.position()))
+
+    def peekIs(kw: String): Bool \ Cursor = Token.isWord(kw, Cursor.peek())
+
+    def peekIsAt(k: Int32, kw: String): Bool \ Cursor = Token.isWord(kw, Cursor.peekAt(k))
+
+    def accept(kw: String): Bool \ Cursor =
+        if (peekIs(kw)) { Cursor.advance(); true } else false
+
+    def expect(kw: String): Unit \ {Cursor, Fail} =
+        if (accept(kw)) () else failHere("expected ${kw}, found ${Token.describe(Cursor.peek())}")
+
+    def peekSym(s: String): Bool \ Cursor = Cursor.peek() == Token.Sym(s)
+
+    def acceptSym(s: String): Bool \ Cursor =
+        if (peekSym(s)) { Cursor.advance(); true } else false
+
+    def expectSym(s: String): Unit \ {Cursor, Fail} =
+        if (acceptSym(s)) () else failHere("expected '${s}', found ${Token.describe(Cursor.peek())}")
+
+    def expectEof(): Unit \ {Cursor, Fail} = match Cursor.peek() {
+        case Token.Eof => ()
+        case t         => failHere("unexpected ${Token.describe(t)}")
+    }
+
+    ///
+    /// An identifier: a quoted name or a bare word that is not reserved.
+    ///
+    def identifier(): String \ {Cursor, Fail} = match Cursor.peek() {
+        case Token.Quoted(s)                              => { Cursor.advance(); s }
+        case Token.Word(w) if not SqlSlop.Sql.isReserved(w) => { Cursor.advance(); w }
+        case t => failHere("expected an identifier, found ${Token.describe(t)}")
+    }
+
+    ///
+    /// Any word or quoted name, reserved or not (constraint and collation names).
+    ///
+    def anyName(): String \ {Cursor, Fail} = match Cursor.peek() {
+        case Token.Quoted(s) => { Cursor.advance(); s }
+        case Token.Word(w)   => { Cursor.advance(); w }
+        case t => failHere("expected a name, found ${Token.describe(t)}")
+    }
+
+    def startsIdentifier(): Bool \ Cursor = match Cursor.peek() {
+        case Token.Quoted(_) => true
+        case Token.Word(w)   => not SqlSlop.Sql.isReserved(w)
+        case _               => false
+    }
+
+    // ---- statements ----------------------------------------------------
+
+    def statement(): Stmt \ {Cursor, Fail} =
+        if (peekIs("SELECT")) Stmt.Select(selectStmt())
+        else if (peekIs("CREATE")) create()
+        else failHere("expected SELECT or CREATE, found ${Token.describe(Cursor.peek())}")
+
+    def selectStmt(): Select \ {Cursor, Fail} =
+        expect("SELECT");
+        let distinct = accept("DISTINCT");
+        let _ = accept("ALL");
+        let columns = commaList(resultColumn);
+        let source = if (accept("FROM")) Some((tableRef(), joins(Nil))) else None;
+        let filter = if (accept("WHERE")) Some(expr()) else None;
+        let groupBy = if (accept("GROUP")) { expect("BY"); commaList(expr) } else Nil;
+        let having = if (accept("HAVING")) Some(expr()) else None;
+        let orderBy = if (accept("ORDER")) { expect("BY"); commaList(orderingTerm) } else Nil;
+        let (limit, offset) =
+            if (accept("LIMIT")) {
+                let first = expr();
+                if (accept("OFFSET")) (Some(first), Some(expr()))
+                else if (acceptSym(",")) { let count = expr(); (Some(count), Some(first)) }
+                else (Some(first), None)
+            } else (None, None);
+        { distinct = distinct, columns = columns, source = source, filter = filter, groupBy = groupBy,
+          having = having, orderBy = orderBy, limit = limit, offset = offset }
+
+    def resultColumn(): ResultColumn \ {Cursor, Fail} =
+        if (acceptSym("*")) ResultColumn.AllOf(None)
+        else if (startsIdentifier() and Cursor.peekAt(1) == Token.Sym(".") and Cursor.peekAt(2) == Token.Sym("*")) {
+            let t = identifier();
+            Cursor.advance();
+            Cursor.advance();
+            ResultColumn.AllOf(Some(t))
+        } else {
+            let e = expr();
+            let asName =
+                if (accept("AS")) Some(identifier())
+                else if (startsIdentifier()) Some(identifier())
+                else None;
+            ResultColumn.Col(e, asName)
+        }
+
+    def tableRef(): TableRef \ {Cursor, Fail} =
+        let name = identifier();
+        let asName =
+            if (accept("AS")) Some(identifier())
+            else if (startsIdentifier()) Some(identifier())
+            else None;
+        { name = name, asName = asName }
+
+    def joins(acc: List[Join]): List[Join] \ {Cursor, Fail} =
+        if (acceptSym(",")) joins(({ kind = JoinKind.Cross, table = tableRef(), on = None }) :: acc)
+        else if (peekIs("NATURAL")) failHere("NATURAL JOIN is not supported")
+        else {
+            let kind =
+                if (accept("LEFT")) { let _ = accept("OUTER"); Some(JoinKind.Left) }
+                else if (accept("INNER")) Some(JoinKind.Inner)
+                else if (accept("CROSS")) Some(JoinKind.Cross)
+                else if (peekIs("JOIN")) Some(JoinKind.Inner)
+                else None;
+            match kind {
+                case None => List.reverse(acc)
+                case Some(k) =>
+                    expect("JOIN");
+                    let t = tableRef();
+                    let on =
+                        if (accept("ON")) Some(expr())
+                        else if (peekIs("USING")) failHere("JOIN ... USING is not supported")
+                        else None;
+                    joins(({ kind = k, table = t, on = on }) :: acc)
+            }
+        }
+
+    def orderingTerm(): (Expr, Bool) \ {Cursor, Fail} =
+        let e = expr();
+        let asc = if (accept("DESC")) false else { let _ = accept("ASC"); true };
+        (e, asc)
+
+    def commaList(item: Unit -> a \ ef): List[a] \ {ef, Cursor} =
+        def loop(acc) = {
+            let x = item();
+            if (acceptSym(",")) loop(x :: acc) else List.reverse(x :: acc)
+        };
+        loop(Nil)
+
+    // ---- expressions ---------------------------------------------------
+
+    pub def expr(): Expr \ {Cursor, Fail} = orExpr()
+
+    def orExpr(): Expr \ {Cursor, Fail} =
+        def loop(l) = if (accept("OR")) loop(Expr.Binary(BinOp.Or, l, andExpr())) else l;
+        loop(andExpr())
+
+    def andExpr(): Expr \ {Cursor, Fail} =
+        def loop(l) = if (accept("AND")) loop(Expr.Binary(BinOp.And, l, notExpr())) else l;
+        loop(notExpr())
+
+    def notExpr(): Expr \ {Cursor, Fail} =
+        if (accept("NOT")) Expr.Unary(UnOp.Not, notExpr()) else equality()
+
+    def equality(): Expr \ {Cursor, Fail} =
+        def loop(l) = {
+            if (acceptSym("=") or acceptSym("==")) loop(Expr.Binary(BinOp.Eq, l, comparison()))
+            else if (acceptSym("!=") or acceptSym("<>")) loop(Expr.Binary(BinOp.Ne, l, comparison()))
+            else if (accept("IS")) {
+                let op = if (accept("NOT")) BinOp.IsNot else BinOp.Is;
+                loop(Expr.Binary(op, l, comparison()))
+            }
+            else if (accept("ISNULL")) loop(Expr.Binary(BinOp.Is, l, Expr.Lit(Value.Null)))
+            else if (accept("NOTNULL")) loop(Expr.Binary(BinOp.IsNot, l, Expr.Lit(Value.Null)))
+            else if (peekIs("NOT") and peekIsAt(1, "NULL")) {
+                Cursor.advance();
+                Cursor.advance();
+                loop(Expr.Binary(BinOp.IsNot, l, Expr.Lit(Value.Null)))
+            }
+            else {
+                let neg = peekIs("NOT") and (peekIsAt(1, "IN") or peekIsAt(1, "LIKE") or peekIsAt(1, "BETWEEN") or peekIsAt(1, "GLOB"));
+                if (neg) Cursor.advance() else ();
+                if (accept("IN")) {
+                    expectSym("(");
+                    let xs = if (acceptSym(")")) Nil else { let l2 = commaList(expr); expectSym(")"); l2 };
+                    loop(Expr.In(neg, l, xs))
+                }
+                else if (accept("LIKE")) {
+                    let p = comparison();
+                    let esc = if (accept("ESCAPE")) Some(comparison()) else None;
+                    loop(Expr.Like(neg, l, p, esc))
+                }
+                else if (accept("BETWEEN")) {
+                    let lo = comparison();
+                    expect("AND");
+                    let hi = comparison();
+                    loop(Expr.Between(neg, l, lo, hi))
+                }
+                else if (peekIs("GLOB")) failHere("GLOB is not supported")
+                else if (neg) failHere("expected IN, LIKE or BETWEEN after NOT")
+                else l
+            }
+        };
+        loop(comparison())
+
+    def comparison(): Expr \ {Cursor, Fail} =
+        def loop(l) = {
+            if (acceptSym("<")) loop(Expr.Binary(BinOp.Lt, l, additive()))
+            else if (acceptSym("<=")) loop(Expr.Binary(BinOp.Le, l, additive()))
+            else if (acceptSym(">")) loop(Expr.Binary(BinOp.Gt, l, additive()))
+            else if (acceptSym(">=")) loop(Expr.Binary(BinOp.Ge, l, additive()))
+            else l
+        };
+        loop(additive())
+
+    def additive(): Expr \ {Cursor, Fail} =
+        def loop(l) = {
+            if (acceptSym("+")) loop(Expr.Binary(BinOp.Add, l, term()))
+            else if (acceptSym("-")) loop(Expr.Binary(BinOp.Sub, l, term()))
+            else l
+        };
+        loop(term())
+
+    def term(): Expr \ {Cursor, Fail} =
+        def loop(l) = {
+            if (acceptSym("*")) loop(Expr.Binary(BinOp.Mul, l, concat()))
+            else if (acceptSym("/")) loop(Expr.Binary(BinOp.Div, l, concat()))
+            else if (acceptSym("%")) loop(Expr.Binary(BinOp.Mod, l, concat()))
+            else l
+        };
+        loop(concat())
+
+    def concat(): Expr \ {Cursor, Fail} =
+        def loop(l) = if (acceptSym("||")) loop(Expr.Binary(BinOp.Concat, l, unary())) else l;
+        loop(unary())
+
+    def unary(): Expr \ {Cursor, Fail} =
+        if (acceptSym("-")) Expr.Unary(UnOp.Neg, unary())
+        else if (acceptSym("+")) Expr.Unary(UnOp.Pos, unary())
+        else primary()
+
+    def primary(): Expr \ {Cursor, Fail} =
+        let nextIsParen = Cursor.peekAt(1) == Token.Sym("(");
+        match Cursor.peek() {
+        case Token.IntLit(i)  => { Cursor.advance(); Expr.Lit(Value.Integer(i)) }
+        case Token.RealLit(r) => { Cursor.advance(); Expr.Lit(Value.Real(r)) }
+        case Token.StrLit(s)  => { Cursor.advance(); Expr.Lit(Value.Text(s)) }
+        case Token.BlobLit(b) => { Cursor.advance(); Expr.Lit(Value.Blob(b)) }
+        case Token.Sym("(")   => {
+            Cursor.advance();
+            let e = expr();
+            expectSym(")");
+            e
+        }
+        case Token.Word(w) if String.toUpperCase(w) == "NULL" => { Cursor.advance(); Expr.Lit(Value.Null) }
+        case Token.Word(w) if String.toUpperCase(w) == "CASE" => { Cursor.advance(); caseExpr() }
+        case Token.Word(w) if String.toUpperCase(w) == "CAST" => {
+            Cursor.advance();
+            expectSym("(");
+            let e = expr();
+            expect("AS");
+            let t = typeName();
+            expectSym(")");
+            Expr.Cast(e, t)
+        }
+        case Token.Word(w) if nextIsParen => { Cursor.advance(); call(String.toLowerCase(w)) }
+        case Token.Quoted(w) if nextIsParen => { Cursor.advance(); call(String.toLowerCase(w)) }
+        case Token.Word(w) if SqlSlop.Sql.isReserved(w) => failHere("unexpected keyword '${w}'")
+        case Token.Word(_) => columnRef()
+        case Token.Quoted(_) => columnRef()
+        case t => failHere("expected an expression, found ${Token.describe(t)}")
+        }
+
+    def columnRef(): Expr \ {Cursor, Fail} =
+        let first = identifier();
+        if (acceptSym(".")) {
+            if (acceptSym("*")) Expr.Star(Some(first)) else Expr.Column(Some(first), identifier())
+        } else Expr.Column(None, first)
+
+    def call(name: String): Expr \ {Cursor, Fail} =
+        expectSym("(");
+        if (acceptSym("*")) { expectSym(")"); Expr.Call(name, false, Expr.Star(None) :: Nil) }
+        else {
+            let distinct = accept("DISTINCT");
+            let args = if (acceptSym(")")) Nil else { let xs = commaList(expr); expectSym(")"); xs };
+            Expr.Call(name, distinct, args)
+        }
+
+    def caseExpr(): Expr \ {Cursor, Fail} =
+        let base = if (peekIs("WHEN")) None else Some(expr());
+        def whens(acc) = {
+            if (accept("WHEN")) {
+                let w = expr();
+                expect("THEN");
+                let t = expr();
+                whens((w, t) :: acc)
+            } else List.reverse(acc)
+        };
+        let ws = whens(Nil);
+        if (List.isEmpty(ws)) failHere("CASE needs at least one WHEN")
+        else {
+            let els = if (accept("ELSE")) Some(expr()) else None;
+            expect("END");
+            Expr.Case(base, ws, els)
+        }
+
+    ///
+    /// A type name: one or more words, optionally followed by `(n)` or `(n, m)`,
+    /// rendered as written but without spaces around the parentheses.
+    ///
+    def typeName(): String \ {Cursor, Fail} =
+        def words(acc) = match Cursor.peek() {
+            case Token.Word(w) if not isColumnConstraintStart(w) and String.toUpperCase(w) != "AS" => { Cursor.advance(); words(w :: acc) }
+            case _ => List.reverse(acc)
+        };
+        let ws = words(Nil);
+        if (List.isEmpty(ws)) failHere("expected a type name, found ${Token.describe(Cursor.peek())}")
+        else {
+            let base = String.intercalate(" ", ws);
+            if (acceptSym("(")) {
+                def nums(acc) = {
+                    let sign = if (acceptSym("-")) "-" else { let _ = acceptSym("+"); "" };
+                    let v = match Cursor.peek() {
+                        case Token.IntLit(i)  => { Cursor.advance(); "${i}" }
+                        case Token.RealLit(r) => { Cursor.advance(); "${r}" }
+                        case t => failHere("expected a number in type name, found ${Token.describe(t)}")
+                    };
+                    if (acceptSym(",")) nums((sign + v) :: acc) else List.reverse((sign + v) :: acc)
+                };
+                let ns = nums(Nil);
+                expectSym(")");
+                "${base}(${String.intercalate(",", ns)})"
+            } else base
+        }
+
+    def isColumnConstraintStart(w: String): Bool =
+        List.memberOf(String.toUpperCase(w),
+            "CONSTRAINT" :: "PRIMARY" :: "NOT" :: "NULL" :: "UNIQUE" :: "CHECK" :: "DEFAULT" ::
+            "COLLATE" :: "REFERENCES" :: "GENERATED" :: Nil)
+
+    // ---- CREATE --------------------------------------------------------
+
+    def create(): Stmt \ {Cursor, Fail} =
+        expect("CREATE");
+        let _ = accept("TEMP") or accept("TEMPORARY");
+        let unique = accept("UNIQUE");
+        if (accept("TABLE")) {
+            if (unique) failHere("UNIQUE is not valid before TABLE") else Stmt.CreateTable(createTable())
+        }
+        else if (accept("INDEX")) Stmt.CreateIndex(createIndex(unique))
+        else failHere("only CREATE TABLE and CREATE INDEX are supported")
+
+    def ifNotExists(): Unit \ {Cursor, Fail} =
+        if (accept("IF")) { expect("NOT"); expect("EXISTS") } else ()
+
+    def createTable(): CreateTable \ {Cursor, Fail} = region rc {
+        ifNotExists();
+        let name = qualifiedName();
+        if (peekIs("AS")) failHere("CREATE TABLE ... AS SELECT is not supported")
+        else {
+            expectSym("(");
+            let columns = MutList.empty(rc);
+            let tablePk = Ref.fresh(rc, Nil);
+            def items() = {
+                if (peekIs("CONSTRAINT") or peekIs("PRIMARY") or peekIs("UNIQUE") or peekIs("CHECK") or peekIs("FOREIGN")) {
+                    match tableConstraint() {
+                        case Some(pk) => Ref.put(pk, tablePk)
+                        case None     => ()
+                    }
+                } else MutList.push(columnDef(), columns);
+                if (acceptSym(",")) items() else expectSym(")")
+            };
+            items();
+            def options(wr) = {
+                if (accept("WITHOUT")) { expect("ROWID"); let _ = acceptSym(","); options(true) }
+                else if (accept("STRICT")) { let _ = acceptSym(","); options(wr) }
+                else wr
+            };
+            let withoutRowid = options(false);
+            { name = name, columns = MutList.toList(columns), tablePrimaryKey = Ref.get(tablePk), withoutRowid = withoutRowid }
+        }
+    }
+
+    ///
+    /// `name` or `schema.name`; the schema part is dropped.
+    ///
+    def qualifiedName(): String \ {Cursor, Fail} =
+        let first = identifier();
+        if (acceptSym(".")) identifier() else first
+
+    def columnDef(): ColumnDef \ {Cursor, Fail} =
+        let name = identifier();
+        let declaredType = match Cursor.peek() {
+            case Token.Word(w) if not isColumnConstraintStart(w) => Some(typeName())
+            case _ => None
+        };
+        def constraints(pk, pkDesc, nn) = {
+            if (accept("CONSTRAINT")) { let _ = anyName(); constraints(pk, pkDesc, nn) }
+            else if (accept("PRIMARY")) {
+                expect("KEY");
+                let desc = if (accept("DESC")) true else { let _ = accept("ASC"); false };
+                conflictClause();
+                let _ = accept("AUTOINCREMENT");
+                constraints(true, desc, nn)
+            }
+            else if (accept("NOT")) { expect("NULL"); conflictClause(); constraints(pk, pkDesc, true) }
+            else if (accept("NULL")) { conflictClause(); constraints(pk, pkDesc, nn) }
+            else if (accept("UNIQUE")) { conflictClause(); constraints(pk, pkDesc, nn) }
+            else if (accept("CHECK")) { expectSym("("); let _ = expr(); expectSym(")"); constraints(pk, pkDesc, nn) }
+            else if (accept("DEFAULT")) { defaultValue(); constraints(pk, pkDesc, nn) }
+            else if (accept("COLLATE")) { let _ = anyName(); constraints(pk, pkDesc, nn) }
+            else if (accept("REFERENCES")) { foreignKeyClause(); constraints(pk, pkDesc, nn) }
+            else if (peekIs("GENERATED") or peekIs("AS")) failHere("generated columns are not supported")
+            else (pk, pkDesc, nn)
+        };
+        let (primaryKey, primaryKeyDesc, notNull) = constraints(false, false, false);
+        { name = name, declaredType = declaredType, primaryKey = primaryKey, primaryKeyDesc = primaryKeyDesc, notNull = notNull }
+
+    def defaultValue(): Unit \ {Cursor, Fail} =
+        if (acceptSym("(")) { let _ = expr(); expectSym(")") }
+        else {
+            let _ = acceptSym("-") or acceptSym("+");
+            match Cursor.peek() {
+                case Token.IntLit(_)  => Cursor.advance()
+                case Token.RealLit(_) => Cursor.advance()
+                case Token.StrLit(_)  => Cursor.advance()
+                case Token.BlobLit(_) => Cursor.advance()
+                case Token.Word(_)    => Cursor.advance()
+                case Token.Quoted(_)  => Cursor.advance()
+                case t => failHere("expected a default value, found ${Token.describe(t)}")
+            }
+        }
+
+    def conflictClause(): Unit \ {Cursor, Fail} =
+        if (accept("ON")) { expect("CONFLICT"); let _ = anyName(); () } else ()
+
+    ///
+    /// `REFERENCES table [(cols)] {ON DELETE|UPDATE action | MATCH name} [[NOT] DEFERRABLE [INITIALLY ...]]`
+    ///
+    def foreignKeyClause(): Unit \ {Cursor, Fail} =
+        let _ = identifier();
+        if (acceptSym("(")) { let _ = commaList(identifier); expectSym(")") } else ();
+        def actions() = {
+            if (accept("ON")) {
+                if (accept("DELETE") or accept("UPDATE")) {
+                    if (accept("SET")) { if (accept("NULL") or accept("DEFAULT")) () else failHere("expected NULL or DEFAULT after SET") }
+                    else if (accept("CASCADE") or accept("RESTRICT")) ()
+                    else if (accept("NO")) expect("ACTION")
+                    else failHere("expected a foreign key action");
+                    actions()
+                } else failHere("expected DELETE or UPDATE after ON")
+            }
+            else if (accept("MATCH")) { let _ = anyName(); actions() }
+            else ()
+        };
+        actions();
+        let _ = accept("NOT");
+        if (accept("DEFERRABLE")) {
+            if (accept("INITIALLY")) { if (accept("DEFERRED") or accept("IMMEDIATE")) () else failHere("expected DEFERRED or IMMEDIATE") } else ()
+        } else ()
+
+    ///
+    /// A table constraint; returns the column names of a PRIMARY KEY.
+    ///
+    def tableConstraint(): Option[List[String]] \ {Cursor, Fail} =
+        if (accept("CONSTRAINT")) { let _ = anyName(); () } else ();
+        if (accept("PRIMARY")) {
+            expect("KEY");
+            expectSym("(");
+            let cols = commaList(indexedColumnName);
+            expectSym(")");
+            conflictClause();
+            Some(cols)
+        }
+        else if (accept("UNIQUE")) {
+            expectSym("(");
+            let _ = commaList(indexedColumnName);
+            expectSym(")");
+            conflictClause();
+            None
+        }
+        else if (accept("CHECK")) { expectSym("("); let _ = expr(); expectSym(")"); None }
+        else if (accept("FOREIGN")) {
+            expect("KEY");
+            expectSym("(");
+            let _ = commaList(identifier);
+            expectSym(")");
+            expect("REFERENCES");
+            foreignKeyClause();
+            None
+        }
+        else failHere("expected a table constraint, found ${Token.describe(Cursor.peek())}")
+
+    ///
+    /// `name [COLLATE c] [ASC|DESC]` inside a PRIMARY KEY or UNIQUE constraint.
+    ///
+    def indexedColumnName(): String \ {Cursor, Fail} =
+        let name = identifier();
+        if (accept("COLLATE")) { let _ = anyName(); () } else ();
+        let _ = accept("ASC") or accept("DESC");
+        name
+
+    def createIndex(unique: Bool): CreateIndex \ {Cursor, Fail} =
+        ifNotExists();
+        let name = qualifiedName();
+        expect("ON");
+        let table = identifier();
+        expectSym("(");
+        let columns = commaList(() -> {
+            let e = expr();
+            if (accept("COLLATE")) { let _ = anyName(); () } else ();
+            let asc = if (accept("DESC")) false else { let _ = accept("ASC"); true };
+            (e, asc)
+        });
+        expectSym(")");
+        let partial = if (accept("WHERE")) Some(expr()) else None;
+        { name = name, table = table, unique = unique, columns = columns, partial = partial }
+
+}

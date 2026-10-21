@@ -13,7 +13,8 @@ milestones.
 | M1 `Header`, `Pager` effect and handlers, `sqlslop info` | done |
 | M2 `Record`, table b-tree scan (leaf and interior pages), `sqlite_schema`, `tables`/`schema` commands | done |
 | M3 overflow chains, rowid seek, page cache in the CLI | done |
-| M4 SQL lexer/parser, schema column binding | next |
+| M4 SQL lexer/parser for `SELECT` and `CREATE TABLE/INDEX`, column binding (affinity, rowid alias) | done |
+| M5 `Eval` + `Exec`: scan, `WHERE`, projection, `ORDER BY`, `LIMIT`, scalar functions | next |
 
 ## Usage
 
@@ -80,7 +81,13 @@ src/SqlSlop/Emit.flix       eff Emit[t] { emit(x) } with collect/count handlers
 src/SqlSlop/Record.flix     record format (serial types) -> Vector[Value]
 src/SqlSlop/BTree.flix      page headers, cells, overflow chains, tableScan(root) emitting
                             (rowid, payload), tableSeek(root, rowid) by binary search
-src/SqlSlop/Schema.flix     sqlite_schema entries: kind, name, tbl_name, rootpage, sql
+src/SqlSlop/Schema.flix     sqlite_schema entries; tableInfo/indexInfo bind columns, affinity, rowid alias
+src/SqlSlop/Sql.flix        reserved words
+src/SqlSlop/Sql/Token.flix  tokens with positions
+src/SqlSlop/Sql/Lexer.flix  tokenizer: words, quoted identifiers ("x", `x`, [x]), numbers, 'strings', X'blobs', comments
+src/SqlSlop/Sql/Ast.flix    expressions, SELECT, CREATE TABLE/INDEX, and a canonical printer
+src/SqlSlop/Sql/Cursor.flix eff Cursor { peek, peekAt, position, advance } for the parser state
+src/SqlSlop/Sql/Parser.flix recursive-descent parser with SQLite's precedence; errors carry positions
 src/SqlSlop/Cli.flix        command line
 src/Main.flix               entry point
 tools/mkfixtures.py         generates test/Fixtures.flix and test/fixtures/pagesize64k.db
@@ -106,6 +113,19 @@ let result = run {
 ```
 java -jar flix.jar check
 java -jar flix.jar test
+```
+
+The SQL subset parsed so far (nothing executes it yet):
+
+```
+SELECT [DISTINCT] cols FROM t [AS a] {[LEFT|INNER|CROSS] JOIN u [ON e] | , u}
+[WHERE e] [GROUP BY e, ...] [HAVING e] [ORDER BY e [ASC|DESC], ...] [LIMIT n [OFFSET m]]
+e: literals, t.c, unary - + NOT, || * / % + - < <= > >= = != IS [NOT] AND OR,
+   IS [NOT] NULL, [NOT] IN (...), [NOT] LIKE p [ESCAPE c], [NOT] BETWEEN a AND b,
+   CASE, CAST(e AS type), f(args), count(*)
+CREATE TABLE with inline and table-level constraints (FOREIGN KEY, CHECK, DEFAULT,
+   COLLATE, ON CONFLICT clauses are parsed and ignored), WITHOUT ROWID detected
+CREATE [UNIQUE] INDEX ... ON t (cols) [WHERE e]
 ```
 
 Three kinds of tests:

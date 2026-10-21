@@ -1,0 +1,135 @@
+use SqlSlop.Fail
+use SqlSlop.SqlError.SqlError
+use SqlSlop.Sql.Ast
+use SqlSlop.Sql.Parser
+
+def expr(sql: String): String = match Fail.toResult(() -> Parser.parseExpr(sql)) {
+    case Ok(e)  => Ast.exprToSql(e)
+    case Err(e) => "ERROR: ${SqlError.message(e)}"
+}
+
+def stmt(sql: String): String = match Fail.toResult(() -> Parser.parseStatement(sql)) {
+    case Ok(s)  => Ast.stmtToSql(s)
+    case Err(e) => "ERROR: ${SqlError.message(e)}"
+}
+
+def parseErrorPos(sql: String): Option[Int32] = match Fail.toResult(() -> Parser.parseStatement(sql)) {
+    case Err(SqlError.Parse(_, pos)) => Some(pos)
+    case _                           => None
+}
+
+@Test
+def parserPrecedence(): Unit \ Assert =
+    // || binds tighter than * in SQLite.
+    Assert.assertEq(expected = "(a OR (b AND (NOT (c = (1 + (2 * (3 || 'x')))))))", expr("a or b and not c = 1 + 2 * 3 || 'x'"));
+    Assert.assertEq(expected = "((1 - 2) - 3)", expr("1 - 2 - 3"));
+    Assert.assertEq(expected = "(1 - (2 * 3))", expr("1 - 2 * 3"));
+    Assert.assertEq(expected = "((1 < 2) = (3 >= 4))", expr("1 < 2 = 3 >= 4"));
+    Assert.assertEq(expected = "((-a) * b)", expr("-a * b"));
+    Assert.assertEq(expected = "((a || b) * c)", expr("a || b * c"));
+    Assert.assertEq(expected = "(((a % b) / c) * d)", expr("a % b / c * d"));
+    Assert.assertEq(expected = "((a + b) * c)", expr("(a + b) * c"))
+
+@Test
+def parserLiterals(): Unit \ Assert =
+    Assert.assertEq(expected = "NULL", expr("null"));
+    Assert.assertEq(expected = "'it''s'", expr("'it''s'"));
+    Assert.assertEq(expected = "X'0aff'", expr("x'0AFF'"));
+    Assert.assertEq(expected = "1.5", expr("1.5"));
+    Assert.assertEq(expected = "(-7)", expr("-7"))
+
+@Test
+def parserColumnsAndCalls(): Unit \ Assert =
+    Assert.assertEq(expected = "t.c", expr("t.c"));
+    Assert.assertEq(expected = "\"Track Id\"", expr("[Track Id]"));
+    Assert.assertEq(expected = "\"select\".\"from\"", expr("\"select\".\"from\""));
+    Assert.assertEq(expected = "count(*)", expr("COUNT(*)"));
+    Assert.assertEq(expected = "count(DISTINCT x)", expr("count(distinct x)"));
+    Assert.assertEq(expected = "substr(name, 1, (n + 1))", expr("SubStr(name, 1, n+1)"));
+    Assert.assertEq(expected = "random()", expr("random()"))
+
+@Test
+def parserComparisonForms(): Unit \ Assert =
+    Assert.assertEq(expected = "(a IS NULL)", expr("a is null"));
+    Assert.assertEq(expected = "(a IS NOT NULL)", expr("a is not null"));
+    Assert.assertEq(expected = "(a IS NOT NULL)", expr("a not null"));
+    Assert.assertEq(expected = "(a IS NULL)", expr("a isnull"));
+    Assert.assertEq(expected = "(a IS NOT NULL)", expr("a notnull"));
+    Assert.assertEq(expected = "(a IS b)", expr("a is b"));
+    Assert.assertEq(expected = "(a != b)", expr("a <> b"));
+    Assert.assertEq(expected = "(a = b)", expr("a == b"));
+    Assert.assertEq(expected = "(a IN (1, 2, 3))", expr("a in (1,2,3)"));
+    Assert.assertEq(expected = "(a NOT IN ())", expr("a not in ()"));
+    Assert.assertEq(expected = "(name LIKE '%x%')", expr("name like '%x%'"));
+    Assert.assertEq(expected = "(name NOT LIKE 'a\\%' ESCAPE '\\')", expr("name not like 'a\\%' escape '\\'"));
+    Assert.assertEq(expected = "(x BETWEEN 1 AND (2 + 3))", expr("x between 1 and 2 + 3"));
+    Assert.assertEq(expected = "((x NOT BETWEEN 1 AND 2) AND y)", expr("x not between 1 and 2 and y"));
+    Assert.assertEq(expected = "(NOT (a = 1))", expr("not a = 1"))
+
+@Test
+def parserCaseAndCast(): Unit \ Assert =
+    Assert.assertEq(expected = "CASE WHEN (a > 1) THEN 'big' WHEN (a > 0) THEN 'small' ELSE 'none' END",
+        expr("case when a > 1 then 'big' when a > 0 then 'small' else 'none' end"));
+    Assert.assertEq(expected = "CASE x WHEN 1 THEN 'one' END", expr("CASE x WHEN 1 THEN 'one' END"));
+    // Type names are kept as written, as SQLite does.
+    Assert.assertEq(expected = "CAST(a AS integer)", expr("cast(a as integer)"));
+    Assert.assertEq(expected = "CAST(a AS varchar(10))", expr("CAST(a AS varchar(10))"));
+    Assert.assertEq(expected = "CAST((1 + 2) AS double precision)", expr("CAST(1+2 AS double precision)"))
+
+@Test
+def parserSelectClauses(): Unit \ Assert =
+    Assert.assertEq(expected = "SELECT *", stmt("select *"));
+    Assert.assertEq(expected = "SELECT DISTINCT a, (b + 1) AS c, t.*, \"x y\" AS z FROM t",
+        stmt("SELECT DISTINCT a, b+1 AS c, t.*, [x y] z FROM t"));
+    Assert.assertEq(expected = "SELECT * FROM t AS a WHERE (a.x = 1) GROUP BY a.y, a.z HAVING (count(*) > 1) ORDER BY a.y ASC, a.z DESC LIMIT 10 OFFSET 5",
+        stmt("select * from t a where a.x = 1 group by a.y, a.z having count(*) > 1 order by a.y, a.z desc limit 10 offset 5;"));
+    Assert.assertEq(expected = "SELECT * FROM t LIMIT 3 OFFSET 7", stmt("select * from t limit 7, 3"))
+
+@Test
+def parserJoins(): Unit \ Assert =
+    Assert.assertEq(expected = "SELECT * FROM a JOIN b ON (a.id = b.id) LEFT JOIN c AS cc ON (b.id = cc.id) CROSS JOIN d JOIN e",
+        stmt("select * from a inner join b on a.id = b.id left outer join c cc on b.id = cc.id cross join d join e"));
+    Assert.assertEq(expected = "SELECT * FROM a CROSS JOIN b WHERE (a.x = b.x)", stmt("select * from a, b where a.x = b.x"));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from a natural join b")));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from a join b using (id)")))
+
+@Test
+def parserErrorsCarryPositions(): Unit \ Assert =
+    Assert.assertEq(expected = Some(9), parseErrorPos("select * frm t"));
+    Assert.assertEq(expected = Some(21), parseErrorPos("select * from t where"));  // at end of input
+    Assert.assertEq(expected = Some(0), parseErrorPos("delete from t"));
+    Assert.assertEq(expected = Some(9), parseErrorPos("select 1 2 3"));
+    Assert.assertEq(expected = Some(13), parseErrorPos("select (1 + 2"));  // at end of input
+    Assert.assertEq(expected = Some(7), parseErrorPos("select from t"))
+
+@Test
+def parserCreateTableInline(): Unit \ Assert =
+    Assert.assertEq(expected = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, data BLOB, flag INTEGER, untyped)",
+        stmt("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, data BLOB, flag INTEGER, untyped)"));
+    Assert.assertEq(expected = "CREATE TABLE t (id integer PRIMARY KEY DESC)", stmt("create table if not exists main.t (id integer primary key desc autoincrement)"));
+    Assert.assertEq(expected = "CREATE TABLE t (a int NOT NULL, b varchar(10), c decimal(10,2), d unsigned big int, e)",
+        stmt("CREATE TABLE t (a int NOT NULL DEFAULT -1, b varchar(10) DEFAULT 'x' COLLATE NOCASE UNIQUE, c decimal(10, 2) CHECK (c > 0), d unsigned big int DEFAULT (1+2), e REFERENCES u(id) ON DELETE CASCADE)"))
+
+@Test
+def parserCreateTableTableConstraints(): Unit \ Assert =
+    // Bracket-quoted names that are plain words print unquoted.
+    Assert.assertEq(expected = "CREATE TABLE Album (AlbumId INTEGER NOT NULL, Title NVARCHAR(160) NOT NULL, ArtistId INTEGER NOT NULL, PRIMARY KEY (AlbumId))",
+        stmt("CREATE TABLE [Album]\n(\n    [AlbumId] INTEGER  NOT NULL,\n    [Title] NVARCHAR(160)  NOT NULL,\n    [ArtistId] INTEGER  NOT NULL,\n    CONSTRAINT [PK_Album] PRIMARY KEY  ([AlbumId]),\n    FOREIGN KEY ([ArtistId]) REFERENCES [Artist] ([ArtistId]) \n\t\tON DELETE NO ACTION ON UPDATE NO ACTION\n)"));
+    Assert.assertEq(expected = "CREATE TABLE pt (p INTEGER NOT NULL, t INTEGER NOT NULL, PRIMARY KEY (p, t))",
+        stmt("CREATE TABLE pt (p INTEGER NOT NULL, t INTEGER NOT NULL, CONSTRAINT pk PRIMARY KEY (p ASC, t), UNIQUE (t, p) ON CONFLICT REPLACE, CHECK (p > 0), FOREIGN KEY (t) REFERENCES tr (id) MATCH SIMPLE NOT DEFERRABLE INITIALLY DEFERRED)"));
+    Assert.assertEq(expected = "CREATE TABLE w (k TEXT, v, PRIMARY KEY (k)) WITHOUT ROWID",
+        stmt("CREATE TABLE w (k TEXT, v, PRIMARY KEY (k)) WITHOUT ROWID, STRICT"))
+
+@Test
+def parserCreateIndex(): Unit \ Assert =
+    Assert.assertEq(expected = "CREATE INDEX IFK_TrackAlbumId ON Track (AlbumId ASC)",
+        stmt("CREATE INDEX [IFK_TrackAlbumId] ON [Track] ([AlbumId])"));
+    Assert.assertEq(expected = "CREATE UNIQUE INDEX i ON t (a DESC, (b + 1) ASC) WHERE (a > 0)",
+        stmt("create unique index if not exists i on t (a desc, b + 1 collate nocase asc) where a > 0"))
+
+@Test
+def parserRejectsUnsupportedStatements(): Unit \ Assert =
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("CREATE VIEW v AS SELECT 1")));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("CREATE TABLE t AS SELECT 1")));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("CREATE TABLE t (a INTEGER GENERATED ALWAYS AS (1))")));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select a glob 'x*' from t")))

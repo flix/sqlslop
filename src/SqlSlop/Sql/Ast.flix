@@ -1,0 +1,245 @@
+///
+/// The abstract syntax of the supported SQL subset, plus a canonical
+/// printer used by the tests and by error messages.
+///
+pub mod SqlSlop.Sql.Ast {
+
+    use SqlSlop.Value
+    use SqlSlop.Value.Value
+
+    pub enum UnOp with Eq, ToString {
+        case Neg
+        case Pos
+        case Not
+    }
+
+    pub enum BinOp with Eq, ToString {
+        case Concat
+        case Mul
+        case Div
+        case Mod
+        case Add
+        case Sub
+        case Lt
+        case Le
+        case Gt
+        case Ge
+        case Eq
+        case Ne
+        case Is
+        case IsNot
+        case And
+        case Or
+    }
+
+    pub enum Expr {
+        case Lit(Value)
+        // Optional table qualifier and column name.
+        case Column(Option[String], String)
+        // `*` or `t.*`; only valid as a result column or as the argument of count().
+        case Star(Option[String])
+        case Unary(UnOp, Expr)
+        case Binary(BinOp, Expr, Expr)
+        // negated, subject, pattern, escape
+        case Like(Bool, Expr, Expr, Option[Expr])
+        // negated, subject, candidates
+        case In(Bool, Expr, List[Expr])
+        // negated, subject, low, high
+        case Between(Bool, Expr, Expr, Expr)
+        // optional base, (when, then) pairs, optional else
+        case Case(Option[Expr], List[(Expr, Expr)], Option[Expr])
+        case Cast(Expr, String)
+        // lower-case function name, DISTINCT flag, arguments
+        case Call(String, Bool, List[Expr])
+    }
+
+    pub enum ResultColumn {
+        // `*` or `t.*`
+        case AllOf(Option[String])
+        // expression with optional alias
+        case Col(Expr, Option[String])
+    }
+
+    pub type alias TableRef = { name = String, asName = Option[String] }
+
+    pub enum JoinKind with Eq, ToString {
+        case Inner
+        case Left
+        case Cross
+    }
+
+    pub type alias Join = { kind = JoinKind, table = TableRef, on = Option[Expr] }
+
+    pub type alias Select = {
+        distinct = Bool,
+        columns = List[ResultColumn],
+        source = Option[(TableRef, List[Join])],
+        filter = Option[Expr],
+        groupBy = List[Expr],
+        having = Option[Expr],
+        // expression and ascending flag
+        orderBy = List[(Expr, Bool)],
+        limit = Option[Expr],
+        offset = Option[Expr]
+    }
+
+    pub type alias ColumnDef = {
+        name = String,
+        declaredType = Option[String],
+        // inline PRIMARY KEY, and whether it said DESC (which defeats the rowid alias)
+        primaryKey = Bool,
+        primaryKeyDesc = Bool,
+        notNull = Bool
+    }
+
+    pub type alias CreateTable = {
+        name = String,
+        columns = List[ColumnDef],
+        // columns of a table-level PRIMARY KEY (...) constraint
+        tablePrimaryKey = List[String],
+        withoutRowid = Bool
+    }
+
+    pub type alias CreateIndex = {
+        name = String,
+        table = String,
+        unique = Bool,
+        // indexed expression and ascending flag
+        columns = List[(Expr, Bool)],
+        // WHERE clause of a partial index
+        partial = Option[Expr]
+    }
+
+    pub enum Stmt {
+        case Select(Select)
+        case CreateTable(CreateTable)
+        case CreateIndex(CreateIndex)
+    }
+
+    ///
+    /// Prints an expression fully parenthesised, so that precedence is explicit.
+    ///
+    pub def exprToSql(e: Expr): String = match e {
+        case Expr.Lit(v)              => Value.show(v)
+        case Expr.Column(None, c)     => ident(c)
+        case Expr.Column(Some(t), c)  => "${ident(t)}.${ident(c)}"
+        case Expr.Star(None)          => "*"
+        case Expr.Star(Some(t))       => "${ident(t)}.*"
+        case Expr.Unary(op, a)        => "(${unOp(op)}${exprToSql(a)})"
+        case Expr.Binary(op, a, b)    => "(${exprToSql(a)} ${binOp(op)} ${exprToSql(b)})"
+        case Expr.Like(neg, a, p, esc) =>
+            let e2 = match esc { case Some(x) => " ESCAPE ${exprToSql(x)}" case None => "" };
+            "(${exprToSql(a)} ${if (neg) "NOT " else ""}LIKE ${exprToSql(p)}${e2})"
+        case Expr.In(neg, a, xs)      => "(${exprToSql(a)} ${if (neg) "NOT " else ""}IN (${exprList(xs)}))"
+        case Expr.Between(neg, a, lo, hi) =>
+            "(${exprToSql(a)} ${if (neg) "NOT " else ""}BETWEEN ${exprToSql(lo)} AND ${exprToSql(hi)})"
+        case Expr.Case(base, whens, els) =>
+            let b = match base { case Some(x) => " ${exprToSql(x)}" case None => "" };
+            let ws = List.map(w -> " WHEN ${exprToSql(fst(w))} THEN ${exprToSql(snd(w))}", whens) |> List.join("");
+            let el = match els { case Some(x) => " ELSE ${exprToSql(x)}" case None => "" };
+            "CASE${b}${ws}${el} END"
+        case Expr.Cast(a, t)          => "CAST(${exprToSql(a)} AS ${t})"
+        case Expr.Call(f, d, args)    => "${f}(${if (d) "DISTINCT " else ""}${exprList(args)})"
+    }
+
+    ///
+    /// Prints a SELECT statement in canonical form.
+    ///
+    pub def selectToSql(s: Select): String =
+        let cols = List.map(c -> match c {
+            case ResultColumn.AllOf(None)    => "*"
+            case ResultColumn.AllOf(Some(t)) => "${ident(t)}.*"
+            case ResultColumn.Col(e, None)   => exprToSql(e)
+            case ResultColumn.Col(e, Some(a)) => "${exprToSql(e)} AS ${ident(a)}"
+        }, s#columns) |> List.join(", ");
+        let source = match s#source {
+            case None => ""
+            case Some((t, joins)) =>
+                let js = List.map(j -> {
+                    let kind = match j#kind { case JoinKind.Inner => "JOIN" case JoinKind.Left => "LEFT JOIN" case JoinKind.Cross => "CROSS JOIN" };
+                    let on = match j#on { case Some(e) => " ON ${exprToSql(e)}" case None => "" };
+                    " ${kind} ${tableRef(j#table)}${on}"
+                }, joins) |> List.join("");
+                " FROM ${tableRef(t)}${js}"
+        };
+        let filter = match s#filter { case Some(e) => " WHERE ${exprToSql(e)}" case None => "" };
+        let group = if (List.isEmpty(s#groupBy)) "" else " GROUP BY ${exprList(s#groupBy)}";
+        let having = match s#having { case Some(e) => " HAVING ${exprToSql(e)}" case None => "" };
+        let order = if (List.isEmpty(s#orderBy)) "" else
+            " ORDER BY " + (List.map(o -> "${exprToSql(fst(o))} ${if (snd(o)) "ASC" else "DESC"}", s#orderBy) |> List.join(", "));
+        let limit = match s#limit { case Some(e) => " LIMIT ${exprToSql(e)}" case None => "" };
+        let offset = match s#offset { case Some(e) => " OFFSET ${exprToSql(e)}" case None => "" };
+        "SELECT ${if (s#distinct) "DISTINCT " else ""}${cols}${source}${filter}${group}${having}${order}${limit}${offset}"
+
+    ///
+    /// Prints a CREATE TABLE statement in canonical form (constraints other
+    /// than PRIMARY KEY and NOT NULL are not kept and so not printed).
+    ///
+    pub def createTableToSql(t: CreateTable): String =
+        let cols = List.map(c -> {
+            let ty = match c#declaredType { case Some(d) => " ${d}" case None => "" };
+            let pk = if (c#primaryKey) (if (c#primaryKeyDesc) " PRIMARY KEY DESC" else " PRIMARY KEY") else "";
+            let nn = if (c#notNull) " NOT NULL" else "";
+            "${ident(c#name)}${ty}${pk}${nn}"
+        }, t#columns);
+        let tpk = if (List.isEmpty(t#tablePrimaryKey)) Nil else ("PRIMARY KEY (${List.map(ident, t#tablePrimaryKey) |> List.join(", ")})") :: Nil;
+        let wr = if (t#withoutRowid) " WITHOUT ROWID" else "";
+        "CREATE TABLE ${ident(t#name)} (${List.join(", ", List.append(cols, tpk))})${wr}"
+
+    ///
+    /// Prints a CREATE INDEX statement in canonical form.
+    ///
+    pub def createIndexToSql(x: CreateIndex): String =
+        let cols = List.map(c -> "${exprToSql(fst(c))} ${if (snd(c)) "ASC" else "DESC"}", x#columns) |> List.join(", ");
+        let partial = match x#partial { case Some(e) => " WHERE ${exprToSql(e)}" case None => "" };
+        "CREATE ${if (x#unique) "UNIQUE " else ""}INDEX ${ident(x#name)} ON ${ident(x#table)} (${cols})${partial}"
+
+    pub def stmtToSql(s: Stmt): String = match s {
+        case Stmt.Select(q)      => selectToSql(q)
+        case Stmt.CreateTable(t) => createTableToSql(t)
+        case Stmt.CreateIndex(x) => createIndexToSql(x)
+    }
+
+    ///
+    /// Quotes an identifier when it is not a plain word.
+    ///
+    pub def ident(s: String): String =
+        let plain = not String.isEmpty(s)
+            and List.forAll(c -> Char.isLetterOrDigit(c) or c == '_', String.toList(s))
+            and not Char.isDigit(String.charAt(0, s))
+            and not SqlSlop.Sql.isReserved(s);
+        if (plain) s else "\"${String.replace(src = "\"", dst = "\"\"", s)}\""
+
+    def tableRef(t: TableRef): String = match t#asName {
+        case Some(a) => "${ident(t#name)} AS ${ident(a)}"
+        case None    => ident(t#name)
+    }
+
+    def exprList(xs: List[Expr]): String = List.map(exprToSql, xs) |> List.join(", ")
+
+    def unOp(op: UnOp): String = match op {
+        case UnOp.Neg => "-"
+        case UnOp.Pos => "+"
+        case UnOp.Not => "NOT "
+    }
+
+    def binOp(op: BinOp): String = match op {
+        case BinOp.Concat => "||"
+        case BinOp.Mul    => "*"
+        case BinOp.Div    => "/"
+        case BinOp.Mod    => "%"
+        case BinOp.Add    => "+"
+        case BinOp.Sub    => "-"
+        case BinOp.Lt     => "<"
+        case BinOp.Le     => "<="
+        case BinOp.Gt     => ">"
+        case BinOp.Ge     => ">="
+        case BinOp.Eq     => "="
+        case BinOp.Ne     => "!="
+        case BinOp.Is     => "IS"
+        case BinOp.IsNot  => "IS NOT"
+        case BinOp.And    => "AND"
+        case BinOp.Or     => "OR"
+    }
+
+}

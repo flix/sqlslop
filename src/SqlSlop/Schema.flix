@@ -10,7 +10,52 @@ pub mod SqlSlop.Schema {
     use SqlSlop.Fail.Fail
     use SqlSlop.Pager.Pager
     use SqlSlop.Record
+    use SqlSlop.Sql.Ast.Expr
+    use SqlSlop.Sql.Ast.Stmt
+    use SqlSlop.Sql.Parser
     use SqlSlop.Value.Value
+
+    ///
+    /// Type affinity of a column, from its declared type.
+    ///
+    pub enum Affinity with Eq, ToString {
+        case IntegerAffinity
+        case TextAffinity
+        case BlobAffinity
+        case RealAffinity
+        case NumericAffinity
+    }
+
+    pub type alias Column = {
+        name = String,
+        declaredType = Option[String],
+        affinity = Affinity,
+        notNull = Bool
+    }
+
+    ///
+    /// A table bound to its columns.
+    ///
+    pub type alias Table = {
+        name = String,
+        rootPage = Int32,
+        columns = Vector[Column],
+        // Index of the column that aliases the rowid (INTEGER PRIMARY KEY), if any.
+        rowidAlias = Option[Int32]
+    }
+
+    ///
+    /// An index bound to its columns.
+    ///
+    pub type alias Index = {
+        name = String,
+        table = String,
+        rootPage = Int32,
+        unique = Bool,
+        // column name and ascending flag
+        columns = Vector[(String, Bool)],
+        partial = Bool
+    }
 
     pub type alias Entry = {
         // "table", "index", "view" or "trigger".
@@ -49,6 +94,87 @@ pub mod SqlSlop.Schema {
     ///
     pub def findTable(name: String, entries: List[Entry]): Option[Entry] =
         List.find(e -> (e#kind == "table" or e#kind == "view") and String.toLowerCase(e#name) == String.toLowerCase(name), entries)
+
+    ///
+    /// Parses the CREATE TABLE statement of `e` and binds its columns.
+    /// Fails for WITHOUT ROWID tables, which are not supported.
+    ///
+    pub def tableInfo(e: Entry): Table \ Fail =
+        if (e#kind != "table") Fail.fail(SqlSlop.SqlError.SqlError.Runtime("${e#name} is a ${e#kind}, not a table"))
+        else match e#sql {
+            case None => Fail.corrupt("table ${e#name} has no CREATE statement")
+            case Some(sql) => match Parser.parseStatement(sql) {
+                case Stmt.CreateTable(ct) =>
+                    if (ct#withoutRowid) Fail.unsupported("table ${e#name} is WITHOUT ROWID")
+                    else {
+                        let columns = List.map(c -> {
+                            name = c#name, declaredType = c#declaredType, affinity = affinityOf(c#declaredType), notNull = c#notNull
+                        }, ct#columns) |> List.toVector;
+                        { name = ct#name, rootPage = e#rootPage, columns = columns, rowidAlias = rowidAlias(ct) }
+                    }
+                case _ => Fail.corrupt("schema entry ${e#name} is not a CREATE TABLE statement")
+            }
+        }
+
+    ///
+    /// Parses the CREATE INDEX statement of `e`. Returns `None` for automatic
+    /// indexes (no statement) and fails for indexes on expressions.
+    ///
+    pub def indexInfo(e: Entry): Option[Index] \ Fail =
+        if (e#kind != "index") Fail.fail(SqlSlop.SqlError.SqlError.Runtime("${e#name} is a ${e#kind}, not an index"))
+        else match e#sql {
+            case None => None
+            case Some(sql) => match Parser.parseStatement(sql) {
+                case Stmt.CreateIndex(ci) =>
+                    let columns = List.map(c -> match fst(c) {
+                        case Expr.Column(None, name) => (name, snd(c))
+                        case other => Fail.unsupported("index ${e#name} on expression ${SqlSlop.Sql.Ast.exprToSql(other)}")
+                    }, ci#columns) |> List.toVector;
+                    Some({ name = ci#name, table = ci#table, rootPage = e#rootPage, unique = ci#unique,
+                           columns = columns, partial = not Option.isEmpty(ci#partial) })
+                case _ => Fail.corrupt("schema entry ${e#name} is not a CREATE INDEX statement")
+            }
+        }
+
+    ///
+    /// Finds the position of column `name` in `t`, ignoring case.
+    ///
+    pub def columnIndex(name: String, t: Table): Option[Int32] =
+        let lower = String.toLowerCase(name);
+        Vector.findIndexOf(c -> String.toLowerCase(c#name) == lower, t#columns)
+
+    ///
+    /// The type affinity SQLite assigns to a declared type (file format §3.1 rules).
+    ///
+    pub def affinityOf(declared: Option[String]): Affinity = match declared {
+        case None => Affinity.BlobAffinity
+        case Some(d) =>
+            let u = String.toUpperCase(d);
+            let has = sub -> String.contains(substr = sub, u);
+            if (has("INT")) Affinity.IntegerAffinity
+            else if (has("CHAR") or has("CLOB") or has("TEXT")) Affinity.TextAffinity
+            else if (has("BLOB")) Affinity.BlobAffinity
+            else if (has("REAL") or has("FLOA") or has("DOUB")) Affinity.RealAffinity
+            else Affinity.NumericAffinity
+    }
+
+    ///
+    /// The rowid alias: the single PRIMARY KEY column whose declared type is
+    /// exactly INTEGER. An inline `PRIMARY KEY DESC` does not alias (SQLite quirk);
+    /// a table-level `PRIMARY KEY (x DESC)` does.
+    ///
+    def rowidAlias(ct: SqlSlop.Sql.Ast.CreateTable): Option[Int32] =
+        let isInteger = c -> Option.exists(t -> String.toUpperCase(t) == "INTEGER", c#declaredType);
+        let inline = List.zipWithIndex(ct#columns) |> List.filter(p -> (snd(p))#primaryKey);
+        match (inline, ct#tablePrimaryKey) {
+            case ((i, c) :: Nil, Nil) => if (isInteger(c) and not c#primaryKeyDesc) Some(i) else None
+            case (Nil, name :: Nil) =>
+                let lower = String.toLowerCase(name);
+                List.zipWithIndex(ct#columns)
+                    |> List.find(p -> String.toLowerCase((snd(p))#name) == lower and isInteger(snd(p)))
+                    |> Option.map(fst)
+            case _ => None
+        }
 
     def toEntry(rowid: Int64, cols: Vector[Value]): Entry \ Fail =
         if (Vector.length(cols) != 5) Fail.corrupt("sqlite_schema row ${rowid} has ${Vector.length(cols)} columns, expected 5")
