@@ -61,6 +61,31 @@ pub mod SqlSlop.Sql.Ast {
         case Collate(Expr, String)
         // negated, subject, pattern
         case Glob(Bool, Expr, Expr)
+        // window function call: name as written, arguments, window specification
+        case Window(String, List[Expr], WindowSpec)
+    }
+
+    pub enum FrameBound {
+        case UnboundedPreceding
+        case Preceding(Expr)
+        case CurrentRow
+        case Following(Expr)
+        case UnboundedFollowing
+    }
+
+    ///
+    /// An OVER clause: optional base window name, partitioning, ordering,
+    /// and the frame (`rows` true for ROWS, false for RANGE; `explicitFrame`
+    /// false when the default frame applies).
+    ///
+    pub type alias WindowSpec = {
+        baseName = Option[String],
+        partitionBy = List[Expr],
+        orderBy = List[(Expr, Bool, Option[Bool])],
+        rows = Bool,
+        frameStart = FrameBound,
+        frameEnd = FrameBound,
+        explicitFrame = Bool
     }
 
     pub enum ResultColumn {
@@ -127,6 +152,8 @@ pub mod SqlSlop.Sql.Ast {
         compounds = List[CompoundTerm],
         // WITH clause: each CTE sees the ones before it
         ctes = List[Cte],
+        // WINDOW clause: named window specifications
+        windows = List[(String, WindowSpec)],
         // whether WITH RECURSIVE was written (recursion is detected regardless)
         withRecursive = Bool
     }
@@ -203,7 +230,31 @@ pub mod SqlSlop.Sql.Ast {
         case Expr.Scalar(q)           => "(${selectToSql(q)})"
         case Expr.Collate(a, c)       => "(${exprToSql(a)} COLLATE ${c})"
         case Expr.Glob(neg, a, p)     => "(${exprToSql(a)} ${if (neg) "NOT " else ""}GLOB ${exprToSql(p)})"
+        case Expr.Window(f, args, w)  => "${f}(${exprList(args)}) OVER (${windowSpecToSql(w)})"
     }
+
+    pub def windowSpecToSql(w: WindowSpec): String =
+        let base = match w#baseName { case Some(b) => ident(b) :: Nil case None => Nil };
+        let part = if (List.isEmpty(w#partitionBy)) Nil else ("PARTITION BY ${exprList(w#partitionBy)}") :: Nil;
+        let order = if (List.isEmpty(w#orderBy)) Nil else ("ORDER BY " + orderTermsToSql(w#orderBy)) :: Nil;
+        let frame = if (not w#explicitFrame) Nil else
+            ("${if (w#rows) "ROWS" else "RANGE"} BETWEEN ${frameBoundToSql(w#frameStart)} AND ${frameBoundToSql(w#frameEnd)}") :: Nil;
+        String.intercalate(" ", List.append(base, List.append(part, List.append(order, frame))))
+
+    def frameBoundToSql(b: FrameBound): String = match b {
+        case FrameBound.UnboundedPreceding => "UNBOUNDED PRECEDING"
+        case FrameBound.Preceding(e)       => "${exprToSql(e)} PRECEDING"
+        case FrameBound.CurrentRow         => "CURRENT ROW"
+        case FrameBound.Following(e)       => "${exprToSql(e)} FOLLOWING"
+        case FrameBound.UnboundedFollowing => "UNBOUNDED FOLLOWING"
+    }
+
+    def orderTermsToSql(terms: List[(Expr, Bool, Option[Bool])]): String =
+        List.map(o -> {
+            let (e, asc, nulls) = o;
+            let nullsText = match nulls { case Some(true) => " NULLS FIRST" case Some(false) => " NULLS LAST" case None => "" };
+            "${exprToSql(e)} ${if (asc) "ASC" else "DESC"}${nullsText}"
+        }, terms) |> List.join(", ")
 
     ///
     /// Returns `true` if `name` (any case) is an aggregate function.
@@ -232,7 +283,32 @@ pub mod SqlSlop.Sql.Ast {
         case Expr.Scalar(_)              => false
         case Expr.Collate(a, _)          => containsAggregate(a)
         case Expr.Glob(_, a, p)          => containsAggregate(a) or containsAggregate(p)
+        case Expr.Window(_, args, _)     => List.exists(containsAggregate, args)
     }
+
+    ///
+    /// Returns `true` if the expression contains a window function call.
+    ///
+    pub def containsWindow(e: Expr): Bool = match e {
+        case Expr.Window(_, _, _)        => true
+        case Expr.Unary(_, a)            => containsWindow(a)
+        case Expr.Binary(_, a, b)        => containsWindow(a) or containsWindow(b)
+        case Expr.Like(_, a, p, esc)     => containsWindow(a) or containsWindow(p) or Option.exists(containsWindow, esc)
+        case Expr.In(_, a, xs)           => containsWindow(a) or List.exists(containsWindow, xs)
+        case Expr.Between(_, a, lo, hi)  => containsWindow(a) or containsWindow(lo) or containsWindow(hi)
+        case Expr.Case(b, ws, els)       => Option.exists(containsWindow, b) or List.exists(w -> containsWindow(fst(w)) or containsWindow(snd(w)), ws) or Option.exists(containsWindow, els)
+        case Expr.Cast(a, _)             => containsWindow(a)
+        case Expr.Call(_, _, args)       => List.exists(containsWindow, args)
+        case Expr.Collate(a, _)          => containsWindow(a)
+        case Expr.Glob(_, a, p)          => containsWindow(a) or containsWindow(p)
+        case _                           => false
+    }
+
+    ///
+    /// Functions that exist only as window functions.
+    ///
+    pub def isWindowOnly(name: String): Bool =
+        List.memberOf(String.toLowerCase(name), "row_number" :: "rank" :: "dense_rank" :: "percent_rank" :: "cume_dist" :: "ntile" :: "lag" :: "lead" :: "first_value" :: "last_value" :: "nth_value" :: Nil)
 
     ///
     /// `min(x)`/`max(x)` with one argument aggregate; with more they are scalar.
@@ -272,12 +348,9 @@ pub mod SqlSlop.Sql.Ast {
         let filter = match s#filter { case Some(e) => " WHERE ${exprToSql(e)}" case None => "" };
         let group = if (List.isEmpty(s#groupBy)) "" else " GROUP BY ${exprList(s#groupBy)}";
         let having = match s#having { case Some(e) => " HAVING ${exprToSql(e)}" case None => "" };
-        let order = if (List.isEmpty(s#orderBy)) "" else
-            " ORDER BY " + (List.map(o -> {
-                let (e, asc, nulls) = o;
-                let nullsText = match nulls { case Some(true) => " NULLS FIRST" case Some(false) => " NULLS LAST" case None => "" };
-                "${exprToSql(e)} ${if (asc) "ASC" else "DESC"}${nullsText}"
-            }, s#orderBy) |> List.join(", "));
+        let windows = if (List.isEmpty(s#windows)) "" else
+            " WINDOW " + (List.map(w -> "${ident(fst(w))} AS (${windowSpecToSql(snd(w))})", s#windows) |> List.join(", "));
+        let order = if (List.isEmpty(s#orderBy)) "" else " ORDER BY " + orderTermsToSql(s#orderBy);
         let limit = match s#limit { case Some(e) => " LIMIT ${exprToSql(e)}" case None => "" };
         let offset = match s#offset { case Some(e) => " OFFSET ${exprToSql(e)}" case None => "" };
         let compounds = List.map(t -> match t {
@@ -296,7 +369,7 @@ pub mod SqlSlop.Sql.Ast {
                     let cs = if (List.isEmpty(columns)) "" else " (${List.map(ident, columns) |> List.join(", ")})";
                     "${ident(name)}${cs} AS (${selectToSql(body)})"
             }, s#ctes) |> List.join(", ")) + " ";
-        "${ctes}SELECT ${if (s#distinct) "DISTINCT " else ""}${cols}${source}${filter}${group}${having}${compounds}${order}${limit}${offset}"
+        "${ctes}SELECT ${if (s#distinct) "DISTINCT " else ""}${cols}${source}${filter}${group}${having}${windows}${compounds}${order}${limit}${offset}"
 
     ///
     /// Returns `true` if a FROM clause of `s`, its derived tables or its

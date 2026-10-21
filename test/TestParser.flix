@@ -97,6 +97,17 @@ def parserJoins(): Unit \ Assert =
     Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from a join b on a.id = b.id using (id)")))
 
 @Test
+def parserWindows(): Unit \ Assert =
+    Assert.assertEq(expected = "row_number() OVER (PARTITION BY g ORDER BY x ASC)", expr("row_number() over (partition by g order by x)"));
+    Assert.assertEq(expected = "sum(v) OVER (ORDER BY x DESC NULLS LAST ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)", expr("sum(v) over (order by x desc nulls last rows 1 preceding)"));
+    Assert.assertEq(expected = "count(*) OVER ()", expr("count(*) over ()"));
+    Assert.assertEq(expected = "max(v) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)", expr("max(v) over (w rows between unbounded preceding and unbounded following)"));
+    Assert.assertEq(expected = "min(v) OVER (w)", expr("min(v) over w"));
+    Assert.assertEq(expected = "SELECT x, rank() OVER (w) FROM t WINDOW w AS (PARTITION BY g ORDER BY x ASC) ORDER BY x ASC", stmt("select x, rank() over w from t window w as (partition by g order by x) order by x"));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select count(*) filter (where x > 1) from t")));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select sum(v) over (order by x groups 1 preceding) from t")))
+
+@Test
 def parserCollateGlobNulls(): Unit \ Assert =
     Assert.assertEq(expected = "(a = ('b' COLLATE NOCASE))", expr("a = 'b' COLLATE NOCASE"));
     Assert.assertEq(expected = "((a COLLATE nocase) = 'b')", expr("a collate nocase = 'b'"));

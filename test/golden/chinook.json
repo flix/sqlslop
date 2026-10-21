@@ -5501,5 +5501,1045 @@
     "16 Toneladas"
    ]
   ]
+ },
+ {
+  "sql": "SELECT g.Name AS genre, t.Name, t.Milliseconds FROM (SELECT GenreId, Name, Milliseconds, row_number() OVER (PARTITION BY GenreId ORDER BY Milliseconds DESC, TrackId) AS rn FROM Track) t JOIN Genre g ON g.GenreId = t.GenreId WHERE t.rn <= 3 AND g.GenreId <= 3 ORDER BY g.GenreId, t.rn",
+  "columns": [
+   "genre",
+   "Name",
+   "Milliseconds"
+  ],
+  "rows": [
+   [
+    "Rock",
+    "Dazed And Confused",
+    1612329
+   ],
+   [
+    "Rock",
+    "Space Truckin'",
+    1196094
+   ],
+   [
+    "Rock",
+    "Dazed And Confused",
+    1116734
+   ],
+   [
+    "Jazz",
+    "My Funny Valentine (Live)",
+    907520
+   ],
+   [
+    "Jazz",
+    "Miles Runs The Voodoo Down",
+    843964
+   ],
+   [
+    "Jazz",
+    "Walkin'",
+    807392
+   ],
+   [
+    "Metal",
+    "Rime of the Ancient Mariner",
+    816509
+   ],
+   [
+    "Metal",
+    "Rime Of The Ancient Mariner",
+    789472
+   ],
+   [
+    "Metal",
+    "Mercyful Fate",
+    671712
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT CustomerId, InvoiceId, Total, sum(Total) OVER (PARTITION BY CustomerId ORDER BY InvoiceDate, InvoiceId) AS running FROM Invoice WHERE CustomerId <= 2 ORDER BY CustomerId, InvoiceId",
+  "columns": [
+   "CustomerId",
+   "InvoiceId",
+   "Total",
+   "running"
+  ],
+  "rows": [
+   [
+    1,
+    98,
+    {
+     "real": "3.98"
+    },
+    {
+     "real": "3.98"
+    }
+   ],
+   [
+    1,
+    121,
+    {
+     "real": "3.96"
+    },
+    {
+     "real": "7.9399999999999995"
+    }
+   ],
+   [
+    1,
+    143,
+    {
+     "real": "5.94"
+    },
+    {
+     "real": "13.879999999999999"
+    }
+   ],
+   [
+    1,
+    195,
+    {
+     "real": "0.99"
+    },
+    {
+     "real": "14.87"
+    }
+   ],
+   [
+    1,
+    316,
+    {
+     "real": "1.98"
+    },
+    {
+     "real": "16.849999999999998"
+    }
+   ],
+   [
+    1,
+    327,
+    {
+     "real": "13.86"
+    },
+    {
+     "real": "30.709999999999997"
+    }
+   ],
+   [
+    1,
+    382,
+    {
+     "real": "8.91"
+    },
+    {
+     "real": "39.62"
+    }
+   ],
+   [
+    2,
+    1,
+    {
+     "real": "1.98"
+    },
+    {
+     "real": "1.98"
+    }
+   ],
+   [
+    2,
+    12,
+    {
+     "real": "13.86"
+    },
+    {
+     "real": "15.84"
+    }
+   ],
+   [
+    2,
+    67,
+    {
+     "real": "8.91"
+    },
+    {
+     "real": "24.75"
+    }
+   ],
+   [
+    2,
+    196,
+    {
+     "real": "1.98"
+    },
+    {
+     "real": "26.73"
+    }
+   ],
+   [
+    2,
+    219,
+    {
+     "real": "3.96"
+    },
+    {
+     "real": "30.69"
+    }
+   ],
+   [
+    2,
+    241,
+    {
+     "real": "5.94"
+    },
+    {
+     "real": "36.63"
+    }
+   ],
+   [
+    2,
+    293,
+    {
+     "real": "0.99"
+    },
+    {
+     "real": "37.620000000000005"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT InvoiceId, InvoiceDate, lag(InvoiceDate) OVER (PARTITION BY CustomerId ORDER BY InvoiceDate, InvoiceId) AS prev, julianday(InvoiceDate) - julianday(lag(InvoiceDate) OVER (PARTITION BY CustomerId ORDER BY InvoiceDate, InvoiceId)) AS gap FROM Invoice WHERE CustomerId = 1 ORDER BY InvoiceId",
+  "columns": [
+   "InvoiceId",
+   "InvoiceDate",
+   "prev",
+   "gap"
+  ],
+  "rows": [
+   [
+    98,
+    "2010-03-11 00:00:00",
+    null,
+    null
+   ],
+   [
+    121,
+    "2010-06-13 00:00:00",
+    "2010-03-11 00:00:00",
+    {
+     "real": "94.0"
+    }
+   ],
+   [
+    143,
+    "2010-09-15 00:00:00",
+    "2010-06-13 00:00:00",
+    {
+     "real": "94.0"
+    }
+   ],
+   [
+    195,
+    "2011-05-06 00:00:00",
+    "2010-09-15 00:00:00",
+    {
+     "real": "233.0"
+    }
+   ],
+   [
+    316,
+    "2012-10-27 00:00:00",
+    "2011-05-06 00:00:00",
+    {
+     "real": "540.0"
+    }
+   ],
+   [
+    327,
+    "2012-12-07 00:00:00",
+    "2012-10-27 00:00:00",
+    {
+     "real": "41.0"
+    }
+   ],
+   [
+    382,
+    "2013-08-07 00:00:00",
+    "2012-12-07 00:00:00",
+    {
+     "real": "243.0"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId, Bytes, avg(Bytes) OVER (ORDER BY TrackId ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS moving FROM Track WHERE TrackId <= 6 ORDER BY TrackId",
+  "columns": [
+   "TrackId",
+   "Bytes",
+   "moving"
+  ],
+  "rows": [
+   [
+    1,
+    11170334,
+    {
+     "real": "8340379.0"
+    }
+   ],
+   [
+    2,
+    5510424,
+    {
+     "real": "6890584.0"
+    }
+   ],
+   [
+    3,
+    3990994,
+    {
+     "real": "4611065.666666667"
+    }
+   ],
+   [
+    4,
+    4331779,
+    {
+     "real": "4871098.0"
+    }
+   ],
+   [
+    5,
+    6290521,
+    {
+     "real": "5778583.666666667"
+    }
+   ],
+   [
+    6,
+    6713451,
+    {
+     "real": "6501986.0"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name, UnitPrice, rank() OVER (ORDER BY UnitPrice DESC) AS rk, dense_rank() OVER (ORDER BY UnitPrice DESC) AS dr, percent_rank() OVER (ORDER BY UnitPrice) AS pr, cume_dist() OVER (ORDER BY UnitPrice) AS cd FROM Track WHERE TrackId IN (1, 2, 3, 2820, 2821) ORDER BY TrackId",
+  "columns": [
+   "Name",
+   "UnitPrice",
+   "rk",
+   "dr",
+   "pr",
+   "cd"
+  ],
+  "rows": [
+   [
+    "For Those About To Rock (We Salute You)",
+    {
+     "real": "0.99"
+    },
+    3,
+    2,
+    {
+     "real": "0.0"
+    },
+    {
+     "real": "0.6"
+    }
+   ],
+   [
+    "Balls to the Wall",
+    {
+     "real": "0.99"
+    },
+    3,
+    2,
+    {
+     "real": "0.0"
+    },
+    {
+     "real": "0.6"
+    }
+   ],
+   [
+    "Fast As a Shark",
+    {
+     "real": "0.99"
+    },
+    3,
+    2,
+    {
+     "real": "0.0"
+    },
+    {
+     "real": "0.6"
+    }
+   ],
+   [
+    "Occupation / Precipice",
+    {
+     "real": "1.99"
+    },
+    1,
+    1,
+    {
+     "real": "0.75"
+    },
+    {
+     "real": "1.0"
+    }
+   ],
+   [
+    "Exodus, Pt. 1",
+    {
+     "real": "1.99"
+    },
+    1,
+    1,
+    {
+     "real": "0.75"
+    },
+    {
+     "real": "1.0"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ArtistId, Name, ntile(4) OVER (ORDER BY ArtistId) AS quartile FROM Artist WHERE ArtistId <= 10 ORDER BY ArtistId",
+  "columns": [
+   "ArtistId",
+   "Name",
+   "quartile"
+  ],
+  "rows": [
+   [
+    1,
+    "AC/DC",
+    1
+   ],
+   [
+    2,
+    "Accept",
+    1
+   ],
+   [
+    3,
+    "Aerosmith",
+    1
+   ],
+   [
+    4,
+    "Alanis Morissette",
+    2
+   ],
+   [
+    5,
+    "Alice In Chains",
+    2
+   ],
+   [
+    6,
+    "Antônio Carlos Jobim",
+    2
+   ],
+   [
+    7,
+    "Apocalyptica",
+    3
+   ],
+   [
+    8,
+    "Audioslave",
+    3
+   ],
+   [
+    9,
+    "BackBeat",
+    4
+   ],
+   [
+    10,
+    "Billy Cobham",
+    4
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT EmployeeId, FirstName, first_value(FirstName) OVER (ORDER BY HireDate, EmployeeId) AS first_hired, last_value(FirstName) OVER (ORDER BY HireDate, EmployeeId ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_hired, nth_value(FirstName, 2) OVER (ORDER BY HireDate, EmployeeId) AS second, lead(FirstName, 1, 'none') OVER (ORDER BY HireDate, EmployeeId) AS next_hired FROM Employee ORDER BY EmployeeId",
+  "columns": [
+   "EmployeeId",
+   "FirstName",
+   "first_hired",
+   "last_hired",
+   "second",
+   "next_hired"
+  ],
+  "rows": [
+   [
+    1,
+    "Andrew",
+    "Jane",
+    "Laura",
+    "Nancy",
+    "Margaret"
+   ],
+   [
+    2,
+    "Nancy",
+    "Jane",
+    "Laura",
+    "Nancy",
+    "Andrew"
+   ],
+   [
+    3,
+    "Jane",
+    "Jane",
+    "Laura",
+    null,
+    "Nancy"
+   ],
+   [
+    4,
+    "Margaret",
+    "Jane",
+    "Laura",
+    "Nancy",
+    "Steve"
+   ],
+   [
+    5,
+    "Steve",
+    "Jane",
+    "Laura",
+    "Nancy",
+    "Michael"
+   ],
+   [
+    6,
+    "Michael",
+    "Jane",
+    "Laura",
+    "Nancy",
+    "Robert"
+   ],
+   [
+    7,
+    "Robert",
+    "Jane",
+    "Laura",
+    "Nancy",
+    "Laura"
+   ],
+   [
+    8,
+    "Laura",
+    "Jane",
+    "Laura",
+    "Nancy",
+    "none"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT GenreId, Name, count(*) OVER (PARTITION BY GenreId) AS in_genre, count(*) OVER () AS total FROM Track WHERE TrackId <= 5 ORDER BY TrackId",
+  "columns": [
+   "GenreId",
+   "Name",
+   "in_genre",
+   "total"
+  ],
+  "rows": [
+   [
+    1,
+    "For Those About To Rock (We Salute You)",
+    5,
+    5
+   ],
+   [
+    1,
+    "Balls to the Wall",
+    5,
+    5
+   ],
+   [
+    1,
+    "Fast As a Shark",
+    5,
+    5
+   ],
+   [
+    1,
+    "Restless and Wild",
+    5,
+    5
+   ],
+   [
+    1,
+    "Princess of the Dawn",
+    5,
+    5
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT g.Name, cnt, sum(cnt) OVER () AS all_tracks, rank() OVER (ORDER BY cnt DESC) AS rk FROM (SELECT GenreId, count(*) AS cnt FROM Track GROUP BY GenreId) c JOIN Genre g ON g.GenreId = c.GenreId ORDER BY rk, g.Name LIMIT 5",
+  "columns": [
+   "Name",
+   "cnt",
+   "all_tracks",
+   "rk"
+  ],
+  "rows": [
+   [
+    "Rock",
+    1297,
+    3503,
+    1
+   ],
+   [
+    "Latin",
+    579,
+    3503,
+    2
+   ],
+   [
+    "Metal",
+    374,
+    3503,
+    3
+   ],
+   [
+    "Alternative & Punk",
+    332,
+    3503,
+    4
+   ],
+   [
+    "Jazz",
+    130,
+    3503,
+    5
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT BillingCountry, count(*) AS n, sum(count(*)) OVER () AS grand, rank() OVER (ORDER BY sum(Total) DESC) AS rk FROM Invoice GROUP BY BillingCountry ORDER BY rk, BillingCountry LIMIT 5",
+  "columns": [
+   "BillingCountry",
+   "n",
+   "grand",
+   "rk"
+  ],
+  "rows": [
+   [
+    "USA",
+    91,
+    412,
+    1
+   ],
+   [
+    "Canada",
+    56,
+    412,
+    2
+   ],
+   [
+    "France",
+    35,
+    412,
+    3
+   ],
+   [
+    "Brazil",
+    35,
+    412,
+    4
+   ],
+   [
+    "Germany",
+    28,
+    412,
+    5
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT InvoiceId, Total, min(Total) OVER w AS mn, max(Total) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS mx, group_concat(InvoiceId) OVER w AS ids FROM Invoice WHERE CustomerId = 3 WINDOW w AS (ORDER BY InvoiceDate, InvoiceId) ORDER BY InvoiceId",
+  "columns": [
+   "InvoiceId",
+   "Total",
+   "mn",
+   "mx",
+   "ids"
+  ],
+  "rows": [
+   [
+    99,
+    {
+     "real": "3.98"
+    },
+    {
+     "real": "3.98"
+    },
+    {
+     "real": "13.86"
+    },
+    "99"
+   ],
+   [
+    110,
+    {
+     "real": "13.86"
+    },
+    {
+     "real": "3.98"
+    },
+    {
+     "real": "13.86"
+    },
+    "99,110"
+   ],
+   [
+    165,
+    {
+     "real": "8.91"
+    },
+    {
+     "real": "3.98"
+    },
+    {
+     "real": "13.86"
+    },
+    "99,110,165"
+   ],
+   [
+    294,
+    {
+     "real": "1.98"
+    },
+    {
+     "real": "1.98"
+    },
+    {
+     "real": "13.86"
+    },
+    "99,110,165,294"
+   ],
+   [
+    317,
+    {
+     "real": "3.96"
+    },
+    {
+     "real": "1.98"
+    },
+    {
+     "real": "13.86"
+    },
+    "99,110,165,294,317"
+   ],
+   [
+    339,
+    {
+     "real": "5.94"
+    },
+    {
+     "real": "1.98"
+    },
+    {
+     "real": "13.86"
+    },
+    "99,110,165,294,317,339"
+   ],
+   [
+    391,
+    {
+     "real": "0.99"
+    },
+    {
+     "real": "0.99"
+    },
+    {
+     "real": "13.86"
+    },
+    "99,110,165,294,317,339,391"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT DISTINCT GenreId, count(*) OVER (PARTITION BY GenreId) AS n FROM Track WHERE GenreId <= 3 ORDER BY GenreId",
+  "columns": [
+   "GenreId",
+   "n"
+  ],
+  "rows": [
+   [
+    1,
+    1297
+   ],
+   [
+    2,
+    130
+   ],
+   [
+    3,
+    374
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId, UnitPrice, sum(UnitPrice) OVER (ORDER BY TrackId DESC) AS s FROM Track WHERE TrackId <= 4 ORDER BY TrackId",
+  "columns": [
+   "TrackId",
+   "UnitPrice",
+   "s"
+  ],
+  "rows": [
+   [
+    1,
+    {
+     "real": "0.99"
+    },
+    {
+     "real": "3.96"
+    }
+   ],
+   [
+    2,
+    {
+     "real": "0.99"
+    },
+    {
+     "real": "2.9699999999999998"
+    }
+   ],
+   [
+    3,
+    {
+     "real": "0.99"
+    },
+    {
+     "real": "1.98"
+    }
+   ],
+   [
+    4,
+    {
+     "real": "0.99"
+    },
+    {
+     "real": "0.99"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId, sum(Milliseconds) OVER (ORDER BY TrackId ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS prev2, count(*) OVER (ORDER BY TrackId ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS rest, sum(Milliseconds) OVER (ORDER BY TrackId ROWS 1 PRECEDING) AS one FROM Track WHERE TrackId <= 5 ORDER BY TrackId",
+  "columns": [
+   "TrackId",
+   "prev2",
+   "rest",
+   "one"
+  ],
+  "rows": [
+   [
+    1,
+    null,
+    5,
+    343719
+   ],
+   [
+    2,
+    343719,
+    4,
+    686281
+   ],
+   [
+    3,
+    686281,
+    3,
+    573181
+   ],
+   [
+    4,
+    573181,
+    2,
+    482670
+   ],
+   [
+    5,
+    482670,
+    1,
+    627469
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT CustomerId, Total, Total - avg(Total) OVER (PARTITION BY CustomerId) AS diff FROM Invoice WHERE CustomerId = 5 ORDER BY InvoiceId",
+  "columns": [
+   "CustomerId",
+   "Total",
+   "diff"
+  ],
+  "rows": [
+   [
+    5,
+    {
+     "real": "1.98"
+    },
+    {
+     "real": "-3.8228571428571434"
+    }
+   ],
+   [
+    5,
+    {
+     "real": "3.96"
+    },
+    {
+     "real": "-1.8428571428571434"
+    }
+   ],
+   [
+    5,
+    {
+     "real": "5.94"
+    },
+    {
+     "real": "0.137142857142857"
+    }
+   ],
+   [
+    5,
+    {
+     "real": "0.99"
+    },
+    {
+     "real": "-4.812857142857143"
+    }
+   ],
+   [
+    5,
+    {
+     "real": "1.98"
+    },
+    {
+     "real": "-3.8228571428571434"
+    }
+   ],
+   [
+    5,
+    {
+     "real": "16.86"
+    },
+    {
+     "real": "11.057142857142857"
+    }
+   ],
+   [
+    5,
+    {
+     "real": "8.91"
+    },
+    {
+     "real": "3.1071428571428568"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Composer, count(*) OVER (PARTITION BY Composer) AS n FROM Track WHERE TrackId <= 10 ORDER BY TrackId",
+  "columns": [
+   "Composer",
+   "n"
+  ],
+  "rows": [
+   [
+    "Angus Young, Malcolm Young, Brian Johnson",
+    6
+   ],
+   [
+    null,
+    1
+   ],
+   [
+    "F. Baltes, S. Kaufman, U. Dirkscneider & W. Hoffman",
+    1
+   ],
+   [
+    "F. Baltes, R.A. Smith-Diesel, S. Kaufman, U. Dirkscneider & W. Hoffman",
+    1
+   ],
+   [
+    "Deaffy & R.A. Smith-Diesel",
+    1
+   ],
+   [
+    "Angus Young, Malcolm Young, Brian Johnson",
+    6
+   ],
+   [
+    "Angus Young, Malcolm Young, Brian Johnson",
+    6
+   ],
+   [
+    "Angus Young, Malcolm Young, Brian Johnson",
+    6
+   ],
+   [
+    "Angus Young, Malcolm Young, Brian Johnson",
+    6
+   ],
+   [
+    "Angus Young, Malcolm Young, Brian Johnson",
+    6
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT x, row_number() OVER (ORDER BY x DESC NULLS LAST) AS rn FROM (SELECT ReportsTo AS x FROM Employee) ORDER BY rn",
+  "columns": [
+   "x",
+   "rn"
+  ],
+  "rows": [
+   [
+    6,
+    1
+   ],
+   [
+    6,
+    2
+   ],
+   [
+    2,
+    3
+   ],
+   [
+    2,
+    4
+   ],
+   [
+    2,
+    5
+   ],
+   [
+    1,
+    6
+   ],
+   [
+    1,
+    7
+   ],
+   [
+    null,
+    8
+   ]
+  ]
  }
 ]

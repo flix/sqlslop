@@ -18,6 +18,7 @@ pub mod SqlSlop.Sql.Parser {
     use SqlSlop.Sql.Ast.CreateTable
     use SqlSlop.Sql.Ast.CreateView
     use SqlSlop.Sql.Ast.Expr
+    use SqlSlop.Sql.Ast.FrameBound
     use SqlSlop.Sql.Ast.Join
     use SqlSlop.Sql.Ast.JoinKind
     use SqlSlop.Sql.Ast.ResultColumn
@@ -26,6 +27,7 @@ pub mod SqlSlop.Sql.Parser {
     use SqlSlop.Sql.Ast.TableRef
     use SqlSlop.Sql.Ast.TableSource
     use SqlSlop.Sql.Ast.UnOp
+    use SqlSlop.Sql.Ast.WindowSpec
     use SqlSlop.Sql.Cursor
     use SqlSlop.Sql.Cursor.Cursor
     use SqlSlop.Sql.Lexer
@@ -156,7 +158,8 @@ pub mod SqlSlop.Sql.Parser {
                 else (Some(firstE), None)
             } else (None, None);
         { distinct = first#distinct, columns = first#columns, source = first#source, filter = first#filter, groupBy = first#groupBy,
-          having = first#having, orderBy = orderBy, limit = limit, offset = offset, compounds = terms, ctes = ctes, withRecursive = withRecursive }
+          having = first#having, orderBy = orderBy, limit = limit, offset = offset, compounds = terms, ctes = ctes, withRecursive = withRecursive,
+          windows = first#windows }
 
     ///
     /// `name [(cols)] AS (select)`
@@ -189,7 +192,7 @@ pub mod SqlSlop.Sql.Parser {
                 else {
                     let cols = List.mapWithIndex((i, e) -> ResultColumn.Col(e, Some("column${i + 1}"), Ast.exprToSql(e)), es);
                     { distinct = false, columns = cols, source = None, filter = None, groupBy = Nil, having = None,
-                      orderBy = Nil, limit = None, offset = None, compounds = Nil, ctes = Nil, withRecursive = false }
+                      orderBy = Nil, limit = None, offset = None, compounds = Nil, ctes = Nil, withRecursive = false, windows = Nil }
                 }
             };
             match rows {
@@ -205,8 +208,16 @@ pub mod SqlSlop.Sql.Parser {
             let filter = if (accept("WHERE")) Some(expr()) else None;
             let groupBy = if (accept("GROUP")) { expect("BY"); commaList(expr) } else Nil;
             let having = if (accept("HAVING")) Some(expr()) else None;
+            let windows = if (accept("WINDOW")) commaList(() -> {
+                let name = identifier();
+                expect("AS");
+                expectSym("(");
+                let w = windowSpec();
+                expectSym(")");
+                (name, w)
+            }) else Nil;
             ({ distinct = distinct, columns = columns, source = source, filter = filter, groupBy = groupBy,
-               having = having, orderBy = Nil, limit = None, offset = None, compounds = Nil, ctes = Nil, withRecursive = false }, Nil)
+               having = having, orderBy = Nil, limit = None, offset = None, compounds = Nil, ctes = Nil, withRecursive = false, windows = windows }, Nil)
         }
 
     def resultColumn(): ResultColumn \ {Cursor, Fail} =
@@ -462,12 +473,49 @@ pub mod SqlSlop.Sql.Parser {
 
     def call(name: String): Expr \ {Cursor, Fail} =
         expectSym("(");
-        if (acceptSym("*")) { expectSym(")"); Expr.Call(name, false, Expr.Star(None) :: Nil) }
-        else {
-            let distinct = accept("DISTINCT");
-            let args = if (acceptSym(")")) Nil else { let xs = commaList(expr); expectSym(")"); xs };
-            Expr.Call(name, distinct, args)
+        let plain =
+            if (acceptSym("*")) { expectSym(")"); Expr.Call(name, false, Expr.Star(None) :: Nil) }
+            else {
+                let distinct = accept("DISTINCT");
+                let args = if (acceptSym(")")) Nil else { let xs = commaList(expr); expectSym(")"); xs };
+                Expr.Call(name, distinct, args)
+            };
+        if (peekIs("FILTER")) failHere("FILTER clauses on aggregates are not supported")
+        else if (accept("OVER")) {
+            let spec =
+                if (acceptSym("(")) { let w = windowSpec(); expectSym(")"); w }
+                else emptyWindow(Some(identifier()));
+            match plain {
+                case Expr.Call(f, false, args) => Expr.Window(f, args, spec)
+                case _ => failHere("DISTINCT is not allowed in a window function")
+            }
         }
+        else plain
+
+    def emptyWindow(base: Option[String]): WindowSpec =
+        { baseName = base, partitionBy = Nil, orderBy = Nil, rows = false,
+          frameStart = FrameBound.UnboundedPreceding, frameEnd = FrameBound.CurrentRow, explicitFrame = false }
+
+    ///
+    /// `[base-name] [PARTITION BY e, …] [ORDER BY terms] [ROWS|RANGE frame]`
+    ///
+    def windowSpec(): WindowSpec \ {Cursor, Fail} =
+        let base = if (startsIdentifier() and not peekIs("PARTITION") and not peekIs("ORDER") and not peekIs("ROWS") and not peekIs("RANGE") and not peekIs("GROUPS")) Some(identifier()) else None;
+        let partitionBy = if (accept("PARTITION")) { expect("BY"); commaList(expr) } else Nil;
+        let orderBy = if (accept("ORDER")) { expect("BY"); commaList(orderingTerm) } else Nil;
+        let (rows, start, end, explicit) =
+            if (peekIs("GROUPS")) failHere("GROUPS frames are not supported")
+            else if (accept("ROWS") or peekIs("RANGE")) {
+                let isRows = not accept("RANGE");
+                let bound = () -> {
+                    if (accept("UNBOUNDED")) { if (accept("PRECEDING")) FrameBound.UnboundedPreceding else { expect("FOLLOWING"); FrameBound.UnboundedFollowing } }
+                    else if (accept("CURRENT")) { expect("ROW"); FrameBound.CurrentRow }
+                    else { let e = expr(); if (accept("PRECEDING")) FrameBound.Preceding(e) else { expect("FOLLOWING"); FrameBound.Following(e) } }
+                };
+                let (st, en) = if (accept("BETWEEN")) { let a = bound(); expect("AND"); let b = bound(); (a, b) } else (bound(), FrameBound.CurrentRow);
+                if (peekIs("EXCLUDE")) failHere("EXCLUDE clauses are not supported") else (isRows, st, en, true)
+            } else (false, FrameBound.UnboundedPreceding, FrameBound.CurrentRow, false);
+        { baseName = base, partitionBy = partitionBy, orderBy = orderBy, rows = rows, frameStart = start, frameEnd = end, explicitFrame = explicit }
 
     def caseExpr(): Expr \ {Cursor, Fail} =
         let base = if (peekIs("WHEN")) None else Some(expr());

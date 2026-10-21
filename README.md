@@ -23,7 +23,8 @@ milestones.
 | M11 compound `SELECT` (`UNION [ALL]`, `INTERSECT`, `EXCEPT`), `VALUES`, `RIGHT`/`FULL OUTER JOIN` | done |
 | M12 common table expressions and `WITH RECURSIVE` | done |
 | M13 `GLOB`, collations (`NOCASE`/`RTRIM`, index seeks included), `NULLS FIRST/LAST`, `IS DISTINCT FROM`, `printf`, `iif`, date/time functions | done |
-| M14 window functions | next |
+| M14 window functions: ranking, `lag`/`lead`, `first/last/nth_value`, aggregates over `PARTITION BY … ORDER BY …` with `ROWS`/`RANGE` frames, named windows | done |
+| M15 `WITHOUT ROWID` tables, covering indexes, `ORDER BY` through an index | next |
 
 ## Usage
 
@@ -257,6 +258,10 @@ e: literals, t.c, unary - + NOT, || * / % + - < <= > >= = != IS [NOT] AND OR,
    [NOT] GLOB p, [NOT] BETWEEN a AND b, e COLLATE name, CASE, CAST(e AS type),
    f(args), count(*)
 ORDER BY e [ASC|DESC] [NULLS FIRST|LAST]
+f(args) OVER ([name] [PARTITION BY e, ...] [ORDER BY terms] [ROWS|RANGE BETWEEN b AND b])
+   with row_number, rank, dense_rank, percent_rank, cume_dist, ntile, lag, lead,
+   first_value, last_value, nth_value and the aggregates; WINDOW name AS (...)
+   after HAVING; RANGE frames take only UNBOUNDED and CURRENT ROW bounds
 CREATE TABLE with inline and table-level constraints (FOREIGN KEY, CHECK, DEFAULT,
    COLLATE, ON CONFLICT clauses are parsed and ignored), WITHOUT ROWID detected
 CREATE [UNIQUE] INDEX ... ON t (cols) [WHERE e]

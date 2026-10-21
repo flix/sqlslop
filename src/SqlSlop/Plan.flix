@@ -25,6 +25,7 @@ pub mod SqlSlop.Plan {
     use SqlSlop.Sql.Ast.CompoundTerm
     use SqlSlop.Sql.Ast.Cte
     use SqlSlop.Sql.Ast.Expr
+    use SqlSlop.Sql.Ast.FrameBound
     use SqlSlop.Sql.Ast.JoinKind
     use SqlSlop.Sql.Ast.ResultColumn
     use SqlSlop.Sql.Ast.Select
@@ -53,6 +54,8 @@ pub mod SqlSlop.Plan {
         case Aggregate(Plan, Int32, List[BExpr], List[AggSpec])
         // keys with ascending flag and NULLS FIRST flag
         case Sort(Plan, List[(BExpr, Bool, Bool)])
+        // window functions: input, input width, one spec per call; output = row ++ one value per spec
+        case Window(Plan, Int32, List[WinSpec])
         case Project(Plan, List[BExpr])
         case Distinct(Plan)
         // limit, offset
@@ -121,6 +124,26 @@ pub mod SqlSlop.Plan {
         case Collate(BExpr, Collation, Bool)
         // negated, subject, pattern
         case Glob(Bool, BExpr, BExpr)
+        // placeholder for the k-th window function while binding; replaced by a slot afterwards
+        case WinRef(Int32)
+    }
+
+    pub enum Frame with Eq, ToString {
+        case UnboundedPreceding
+        case Preceding(Int64)
+        case CurrentRow
+        case Following(Int64)
+        case UnboundedFollowing
+    }
+
+    ///
+    /// A bound window function call: lower-case name, arguments, partition
+    /// keys, order keys (ascending, NULLS FIRST), ROWS (true) or RANGE
+    /// frame and its bounds.
+    ///
+    pub type alias WinSpec = {
+        name = String, args = List[BExpr], partitionBy = List[BExpr], orderBy = List[(BExpr, Bool, Bool)],
+        rows = Bool, frameStart = Frame, frameEnd = Frame
     }
 
     ///
@@ -177,7 +200,7 @@ pub mod SqlSlop.Plan {
     def planIn(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32, ctes: List[CteBinding]): Query \ Fail =
         let withCtes = List.foldLeft((acc, c) -> bindCte(c, entries, outers, envWidth, acc) :: acc, ctes, s#ctes);
         let bare = { distinct = s#distinct, columns = s#columns, source = s#source, filter = s#filter, groupBy = s#groupBy, having = s#having,
-                     orderBy = s#orderBy, limit = s#limit, offset = s#offset, compounds = s#compounds, ctes = Nil, withRecursive = false };
+                     orderBy = s#orderBy, limit = s#limit, offset = s#offset, compounds = s#compounds, ctes = Nil, withRecursive = false, windows = s#windows };
         if (List.isEmpty(s#compounds)) planCore(bare, entries, outers, envWidth, withCtes) else planCompound(bare, entries, outers, envWidth, withCtes)
 
     ///
@@ -194,7 +217,7 @@ pub mod SqlSlop.Plan {
             let initialBody = { distinct = body#distinct, columns = body#columns, source = body#source, filter = body#filter,
                                 groupBy = body#groupBy, having = body#having, orderBy = Nil, limit = None, offset = None,
                                 compounds = if (lastRefers) List.take(List.length(body#compounds) - 1, body#compounds) else body#compounds,
-                                ctes = body#ctes, withRecursive = body#withRecursive };
+                                ctes = body#ctes, withRecursive = body#withRecursive, windows = body#windows };
             if (Ast.referencesTable(initialBody, name)) Fail.fail(SqlError.Runtime("circular reference: ${name}"))
             else if (not lastRefers) {
                 let q = planIn(body, entries, outers, envWidth, ctes);
@@ -240,7 +263,7 @@ pub mod SqlSlop.Plan {
     ///
     def planCompound(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32, ctes: List[CteBinding]): Query \ Fail =
         let bare = { distinct = s#distinct, columns = s#columns, source = s#source, filter = s#filter, groupBy = s#groupBy,
-                     having = s#having, orderBy = Nil, limit = None, offset = None, compounds = Nil, ctes = Nil, withRecursive = false };
+                     having = s#having, orderBy = Nil, limit = None, offset = None, compounds = Nil, ctes = Nil, withRecursive = false, windows = s#windows };
         let first = planCore(bare, entries, outers, envWidth, ctes);
         let n = Vector.length(first#columns);
         let combined = List.foldLeft((acc, term) -> match term {
@@ -367,7 +390,13 @@ pub mod SqlSlop.Plan {
             or List.exists(c -> match c { case ResultColumn.Col(e, _, _) => Ast.containsAggregate(e) case _ => false }, s#columns)
             or List.exists(o -> { let (oe, _, _) = o; Ast.containsAggregate(oe) }, s#orderBy);
         let aggs = if (aggMode) Some(MutList.empty(rc)) else None;
-        let (projection, names) = bindResultColumns(s#columns, scope, aggs, entries);
+        let winMode = List.exists(c -> match c { case ResultColumn.Col(e, _, _) => Ast.containsWindow(e) case _ => false }, s#columns)
+            or List.exists(o -> { let (oe, _, _) = o; Ast.containsWindow(oe) }, s#orderBy);
+        let wins = if (winMode) Some(MutList.empty(rc)) else None;
+        if (Option.exists(Ast.containsWindow, s#filter) or List.exists(Ast.containsWindow, s#groupBy) or Option.exists(Ast.containsWindow, s#having))
+            Fail.fail(SqlError.Runtime("misuse of window function"))
+        else ();
+        let (projection, names) = bindResultColumns(s#columns, scope, aggs, wins, s#windows, entries);
         let aliases = List.zip(s#columns, projection) |> List.filterMap(p -> match fst(p) {
             case ResultColumn.Col(_, Some(a), _) => Some((String.toLowerCase(a), snd(p)))
             case _ => None
@@ -382,7 +411,7 @@ pub mod SqlSlop.Plan {
             } else filtered1;
         let orderBy = List.map(o -> {
             let (oe, asc, nulls) = o;
-            (bindOrderKey(oe, scope, aggs, aliases, projection, entries), asc, Option.getWithDefault(asc, nulls))
+            (bindOrderKey(oe, scope, aggs, wins, s#windows, aliases, projection, entries), asc, Option.getWithDefault(asc, nulls))
         }, s#orderBy);
         // aggregates first seen in ORDER BY must be included in the aggregate step: rebuild specs
         let aggregated1 = match (aggregated, aggs) {
@@ -392,8 +421,16 @@ pub mod SqlSlop.Plan {
         };
         let limit = Option.map(e -> bindExpr(e, scopeOf(Nil, 0), None, entries), s#limit);
         let offset = Option.map(e -> bindExpr(e, scopeOf(Nil, 0), None, entries), s#offset);
-        let sorted = if (List.isEmpty(orderBy)) aggregated1 else Plan.Sort(aggregated1, orderBy);
-        let projected = Plan.Project(sorted, projection);
+        // window functions run over the (aggregated) rows; their placeholders become slots after the aggregates
+        let aggCount = match aggs { case Some(l) => MutList.length(l) case None => 0 };
+        let winBase = scope#width + aggCount;
+        let specs = match wins { case Some(l) => List.map(snd, MutList.toList(l)) case None => Nil };
+        let windowed = if (List.isEmpty(specs)) aggregated1 else Plan.Window(aggregated1, winBase, specs);
+        let resolveWin = e -> resolveWinRefs(e, winBase);
+        let projection1 = List.map(resolveWin, projection);
+        let orderBy1 = List.map(k -> { let (e, asc, nf) = k; (resolveWin(e), asc, nf) }, orderBy);
+        let sorted = if (List.isEmpty(orderBy1)) windowed else Plan.Sort(windowed, orderBy1);
+        let projected = Plan.Project(sorted, projection1);
         let distinct = if (s#distinct) Plan.Distinct(projected) else projected;
         let limited = if (Option.isEmpty(limit) and Option.isEmpty(offset)) distinct else Plan.Limit(distinct, limit, offset);
         { plan = limited, columns = List.toVector(names), affinities = List.toVector(List.map(exprAffinity, projection)) }
@@ -575,6 +612,7 @@ pub mod SqlSlop.Plan {
                 case Plan.Aggregate(c, _, keys, specs) =>
                     List.append(lines(c, depth + 1), "${pad}AGGREGATE ${List.length(specs)} functions GROUP BY ${List.length(keys)} keys" :: Nil)
                 case Plan.Sort(c, keys) => List.append(lines(c, depth + 1), "${pad}SORT BY ${List.length(keys)} keys" :: Nil)
+                case Plan.Window(c, _, specs) => List.append(lines(c, depth + 1), "${pad}WINDOW ${List.length(specs)} functions" :: Nil)
                 case Plan.Project(c, es) => List.append(lines(c, depth + 1), "${pad}PROJECT ${List.length(es)} columns" :: Nil)
                 case Plan.Distinct(c) => List.append(lines(c, depth + 1), "${pad}DISTINCT" :: Nil)
                 case Plan.Limit(c, _, _) => List.append(lines(c, depth + 1), "${pad}LIMIT" :: Nil)
@@ -643,6 +681,7 @@ pub mod SqlSlop.Plan {
         case BExpr.ScalarSub(_, r)    => r
         case BExpr.Collate(a, _, _)   => maxSlot(a)
         case BExpr.Glob(_, a, p)      => Int32.max(maxSlot(a), maxSlot(p))
+        case BExpr.WinRef(_)          => -1
     }
 
     ///
@@ -676,6 +715,7 @@ pub mod SqlSlop.Plan {
         case BExpr.ScalarSub(_, _)         => e
         case BExpr.Collate(a, co, x)       => BExpr.Collate(f(a), co, x)
         case BExpr.Glob(n, a, pat)         => BExpr.Glob(n, f(a), f(pat))
+        case BExpr.WinRef(_)               => e
     }
 
     ///
@@ -750,6 +790,10 @@ pub mod SqlSlop.Plan {
                 Plan.Aggregate(mapExprs(c, f), w, List.map(f, keys),
                     List.map(sp -> { name = sp#name, arg = Option.map(f, sp#arg), distinct = sp#distinct, separator = Option.map(f, sp#separator) }, specs))
             case Plan.Sort(c, keys) => Plan.Sort(mapExprs(c, f), List.map(k -> { let (e, asc, nf) = k; (f(e), asc, nf) }, keys))
+            case Plan.Window(c, w, specs) => Plan.Window(mapExprs(c, f), w, List.map(sp -> {
+                name = sp#name, args = List.map(f, sp#args), partitionBy = List.map(f, sp#partitionBy),
+                orderBy = List.map(k -> { let (e, asc, nf) = k; (f(e), asc, nf) }, sp#orderBy),
+                rows = sp#rows, frameStart = sp#frameStart, frameEnd = sp#frameEnd }, specs))
             case Plan.Project(c, es) => Plan.Project(mapExprs(c, f), List.map(f, es))
             case Plan.Distinct(c) => Plan.Distinct(mapExprs(c, f))
             case Plan.Limit(c, l, o) => Plan.Limit(mapExprs(c, f), Option.map(f, l), Option.map(f, o))
@@ -785,6 +829,7 @@ pub mod SqlSlop.Plan {
             case BExpr.ScalarSub(sub, _) => { let m = envRefMax(sub, lo, hi); if (m > Ref.get(best)) Ref.put(m, best) else () }
             case BExpr.Collate(a, _, _) => go(a)
             case BExpr.Glob(_, a, pat) => { go(a); go(pat) }
+            case BExpr.WinRef(_) => ()
         }
 
     ///
@@ -806,7 +851,7 @@ pub mod SqlSlop.Plan {
     ///
     /// Expands `*` and binds each result column; returns the expressions and their names.
     ///
-    def bindResultColumns(cols: List[ResultColumn], scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): (List[BExpr], List[String]) \ {r, Fail} =
+    def bindResultColumns(cols: List[ResultColumn], scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], wins: Option[MutList[(String, WinSpec), r]], named: List[(String, Ast.WindowSpec)], entries: List[Entry]): (List[BExpr], List[String]) \ {r, Fail} =
         let bound = List.flatMap(c -> match c {
             case ResultColumn.AllOf(q) =>
                 let tables = match q {
@@ -816,7 +861,7 @@ pub mod SqlSlop.Plan {
                 if (List.isEmpty(tables)) Fail.fail(SqlError.Runtime(match q { case Some(n) => "no such table: ${n}" case None => "no tables specified" }))
                 else List.flatMap(sc -> Vector.toList(Vector.mapWithIndex((i, col) -> (BExpr.Col(sc#offset + i, snd(col)), fst(col)), sc#columns))
                     |> List.filter(p -> not List.memberOf(String.toLowerCase(snd(p)), sc#hidden)), tables)
-            case ResultColumn.Col(e, Some(a), _) => (bindExpr(e, scope, aggs, entries), a) :: Nil
+            case ResultColumn.Col(e, Some(a), _) => (bindTop(e, scope, aggs, wins, named, entries), a) :: Nil
             case ResultColumn.Col(e, None, text) =>
                 let name = match e {
                     case Expr.Column(q, n) => match lookupColumn(q, n, scope) {
@@ -825,9 +870,100 @@ pub mod SqlSlop.Plan {
                     }
                     case _ => text
                 };
-                (bindExpr(e, scope, aggs, entries), name) :: Nil
+                (bindTop(e, scope, aggs, wins, named, entries), name) :: Nil
         }, cols);
         (List.map(fst, bound), List.map(snd, bound))
+
+    ///
+    /// Binds a result or ORDER BY expression, registering its window calls.
+    /// Window calls are replaced by `WinRef` placeholders; everything else is
+    /// bound as usual (aggregates inside window arguments included).
+    ///
+    def bindTop(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], wins: Option[MutList[(String, WinSpec), r]], named: List[(String, Ast.WindowSpec)], entries: List[Entry]): BExpr \ {r, Fail} = match e {
+        case Expr.Window(f, args, spec) => match wins {
+            case None => Fail.fail(SqlError.Runtime("misuse of window function ${f}()"))
+            case Some(list) =>
+                let key = Ast.exprToSql(e);
+                let existing = MutList.toList(list) |> List.zipWithIndex |> List.find(p -> fst(snd(p)) == key) |> Option.map(fst);
+                let index = match existing {
+                    case Some(i) => i
+                    case None =>
+                        let full = resolveWindow(spec, named, 0);
+                        let lower = String.toLowerCase(f);
+                        if (not Ast.isWindowOnly(lower) and not Ast.isAggregateName(lower)) Fail.fail(SqlError.Runtime("${f}() may not be used as a window function"))
+                        else {
+                            // count(*) has no argument; other stars are errors
+                            let plainArgs = match args { case Expr.Star(_) :: Nil => if (lower == "count") Nil else args case _ => args };
+                            let bound = {
+                                name = lower,
+                                args = List.map(a -> bindExpr(a, scope, aggs, entries), plainArgs),
+                                partitionBy = List.map(a -> bindExpr(a, scope, aggs, entries), full#partitionBy),
+                                orderBy = List.map(o -> { let (oe, asc, nulls) = o; (bindExpr(oe, scope, aggs, entries), asc, Option.getWithDefault(asc, nulls)) }, full#orderBy),
+                                rows = full#rows,
+                                frameStart = frameOf(full#frameStart, full#rows),
+                                frameEnd = frameOf(full#frameEnd, full#rows)
+                            };
+                            MutList.push((key, bound), list);
+                            MutList.length(list) - 1
+                        }
+                };
+                BExpr.WinRef(index)
+        }
+        case Expr.Unary(op, a)        => BExpr.Unary(op, bindTop(a, scope, aggs, wins, named, entries))
+        case Expr.Binary(op, a, b)    => BExpr.Binary(op, bindTop(a, scope, aggs, wins, named, entries), bindTop(b, scope, aggs, wins, named, entries))
+        case Expr.Cast(a, t)          => BExpr.Cast(bindTop(a, scope, aggs, wins, named, entries), Schema.affinityOf(Some(t)))
+        case Expr.Collate(a, name)    => match Eval.collationFromName(name) {
+            case Some(co) => BExpr.Collate(bindTop(a, scope, aggs, wins, named, entries), co, true)
+            case None     => Fail.fail(SqlError.Runtime("no such collation sequence: ${name}"))
+        }
+        case Expr.Case(base, whens, els) =>
+            BExpr.Case(Option.map(x -> bindTop(x, scope, aggs, wins, named, entries), base),
+                List.map(w -> (bindTop(fst(w), scope, aggs, wins, named, entries), bindTop(snd(w), scope, aggs, wins, named, entries)), whens),
+                Option.map(x -> bindTop(x, scope, aggs, wins, named, entries), els))
+        case Expr.Call(f, d, args) if not Ast.isAggregateCall(f, args) and List.exists(Ast.containsWindow, args) =>
+            BExpr.Call(String.toLowerCase(f), List.map(a -> bindTop(a, scope, aggs, wins, named, entries), args)) |> (b -> if (d) Fail.fail(SqlError.Runtime("DISTINCT is not allowed in ${f}()")) else b)
+        case _ => if (Ast.containsWindow(e)) Fail.fail(SqlError.Runtime("window functions are not supported in this position")) else bindExpr(e, scope, aggs, entries)
+    }
+
+    ///
+    /// Resolves a window's base name (`OVER w`, `OVER (w …)`) against the
+    /// WINDOW clause, inheriting partitioning, ordering and frame.
+    ///
+    def resolveWindow(spec: Ast.WindowSpec, named: List[(String, Ast.WindowSpec)], depth: Int32): Ast.WindowSpec \ Fail = match spec#baseName {
+        case None => spec
+        case Some(b) =>
+            if (depth > 16) Fail.fail(SqlError.Runtime("window ${b} is defined in terms of itself"))
+            else match List.find(w -> String.toLowerCase(fst(w)) == String.toLowerCase(b), named) {
+                case None => Fail.fail(SqlError.Runtime("no such window: ${b}"))
+                case Some((_, baseSpec0)) =>
+                    let baseSpec = resolveWindow(baseSpec0, named, depth + 1);
+                    { baseName = None,
+                      partitionBy = if (List.isEmpty(spec#partitionBy)) baseSpec#partitionBy else spec#partitionBy,
+                      orderBy = if (List.isEmpty(spec#orderBy)) baseSpec#orderBy else spec#orderBy,
+                      rows = if (spec#explicitFrame) spec#rows else baseSpec#rows,
+                      frameStart = if (spec#explicitFrame) spec#frameStart else baseSpec#frameStart,
+                      frameEnd = if (spec#explicitFrame) spec#frameEnd else baseSpec#frameEnd,
+                      explicitFrame = spec#explicitFrame or baseSpec#explicitFrame }
+            }
+    }
+
+    def frameOf(b: FrameBound, rows: Bool): Frame \ Fail = match b {
+        case FrameBound.UnboundedPreceding => Frame.UnboundedPreceding
+        case FrameBound.CurrentRow         => Frame.CurrentRow
+        case FrameBound.UnboundedFollowing => Frame.UnboundedFollowing
+        case FrameBound.Preceding(Expr.Lit(Value.Integer(n))) if rows and n >= 0i64 => Frame.Preceding(n)
+        case FrameBound.Following(Expr.Lit(Value.Integer(n))) if rows and n >= 0i64 => Frame.Following(n)
+        case FrameBound.Preceding(_) => Fail.unsupported(if (rows) "a non-constant frame offset" else "RANGE frames with offsets")
+        case FrameBound.Following(_) => Fail.unsupported(if (rows) "a non-constant frame offset" else "RANGE frames with offsets")
+    }
+
+    ///
+    /// Replaces window placeholders by their slots after the input row.
+    ///
+    def resolveWinRefs(e: BExpr, base: Int32): BExpr = match e {
+        case BExpr.WinRef(k) => BExpr.Col(base + k, Affinity.BlobAffinity)
+        case _ => mapExprChildren(e, x -> resolveWinRefs(x, base))
+    }
 
     ///
     /// Resolves a result-column number or alias; `None` if `e` is neither.
@@ -854,10 +990,10 @@ pub mod SqlSlop.Plan {
     ///
     /// ORDER BY terms: aliases and column numbers take precedence over columns.
     ///
-    def bindOrderKey(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], aliases: List[(String, BExpr)], projection: List[BExpr], entries: List[Entry]): BExpr \ {r, Fail} =
+    def bindOrderKey(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], wins: Option[MutList[(String, WinSpec), r]], named: List[(String, Ast.WindowSpec)], aliases: List[(String, BExpr)], projection: List[BExpr], entries: List[Entry]): BExpr \ {r, Fail} =
         match resolveAlias(e, aliases, projection) {
             case Some(b) => b
-            case None    => bindWithAliases(e, scope, aggs, aliases, true, entries)
+            case None    => if (Ast.containsWindow(e)) bindTop(e, scope, aggs, wins, named, entries) else bindWithAliases(e, scope, aggs, aliases, true, entries)
         }
 
     ///
@@ -905,14 +1041,43 @@ pub mod SqlSlop.Plan {
         case Expr.Star(_)             => Fail.fail(SqlError.Runtime("* is only allowed as a result column or in count(*)"))
         case Expr.Unary(op, a)        => BExpr.Unary(op, bindExpr(a, scope, aggs, entries))
         case Expr.Binary(op, a, b)    => BExpr.Binary(op, bindExpr(a, scope, aggs, entries), bindExpr(b, scope, aggs, entries))
-        case Expr.Like(n, a, p, esc)  => BExpr.Like(n, bindExpr(a, scope, aggs, entries), bindExpr(p, scope, aggs, entries), Option.map(x -> bindExpr(x, scope, aggs, entries), esc))
-        case Expr.In(n, a, xs)        => BExpr.In(n, bindExpr(a, scope, aggs, entries), List.map(x -> bindExpr(x, scope, aggs, entries), xs))
-        case Expr.Between(n, a, lo, hi) => BExpr.Between(n, bindExpr(a, scope, aggs, entries), bindExpr(lo, scope, aggs, entries), bindExpr(hi, scope, aggs, entries))
-        case Expr.Case(base, whens, els) =>
-            BExpr.Case(Option.map(x -> bindExpr(x, scope, aggs, entries), base),
-                List.map(w -> (bindExpr(fst(w), scope, aggs, entries), bindExpr(snd(w), scope, aggs, entries)), whens),
-                Option.map(x -> bindExpr(x, scope, aggs, entries), els))
         case Expr.Cast(a, t)          => BExpr.Cast(bindExpr(a, scope, aggs, entries), Schema.affinityOf(Some(t)))
+        case Expr.Collate(a, name)    => match Eval.collationFromName(name) {
+            case Some(co) => BExpr.Collate(bindExpr(a, scope, aggs, entries), co, true)
+            case None     => Fail.fail(SqlError.Runtime("no such collation sequence: ${name}"))
+        }
+        case Expr.Glob(neg, a, pat)   => BExpr.Glob(neg, bindExpr(a, scope, aggs, entries), bindExpr(pat, scope, aggs, entries))
+        case Expr.Like(_, _, _, _)    => bindPredicate(e, scope, aggs, entries)
+        case Expr.In(_, _, _)         => bindPredicate(e, scope, aggs, entries)
+        case Expr.Between(_, _, _, _) => bindPredicate(e, scope, aggs, entries)
+        case Expr.Case(_, _, _)       => bindPredicate(e, scope, aggs, entries)
+        case Expr.Call(_, _, _)       => bindCall(e, scope, aggs, entries)
+        case Expr.InSelect(_, _, _)   => bindSubqueryExpr(e, scope, aggs, entries)
+        case Expr.Exists(_, _)        => bindSubqueryExpr(e, scope, aggs, entries)
+        case Expr.Scalar(_)           => bindSubqueryExpr(e, scope, aggs, entries)
+        case Expr.Window(f, _, _)     => Fail.fail(SqlError.Runtime("misuse of window function ${f}()"))
+    }
+
+    ///
+    /// LIKE, IN, BETWEEN and CASE (kept apart from `bindExpr` to keep each
+    /// generated method small).
+    ///
+    def bindPredicate(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ {r, Fail} =
+        let go = x -> bindExpr(x, scope, aggs, entries);
+        match e {
+            case Expr.Like(n, a, p, esc)  => BExpr.Like(n, go(a), go(p), Option.map(go, esc))
+            case Expr.In(n, a, xs)        => BExpr.In(n, go(a), List.map(go, xs))
+            case Expr.Between(n, a, lo, hi) => BExpr.Between(n, go(a), go(lo), go(hi))
+            case Expr.Case(base, whens, els) =>
+                BExpr.Case(Option.map(go, base), List.map(w -> (go(fst(w)), go(snd(w))), whens), Option.map(go, els))
+            case _ => go(e)
+        }
+
+    ///
+    /// Function calls: aggregates become slots after the input row (when
+    /// allowed); scalar functions bind their arguments.
+    ///
+    def bindCall(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ {r, Fail} = match e {
         case Expr.Call(f, distinct, args) =>
             let lower = String.toLowerCase(f);
             if (Ast.isAggregateCall(f, args)) match aggs {
@@ -938,6 +1103,13 @@ pub mod SqlSlop.Plan {
             }
             else if (distinct) Fail.fail(SqlError.Runtime("DISTINCT is not allowed in ${f}()"))
             else BExpr.Call(lower, List.map(x -> bindExpr(x, scope, aggs, entries), args))
+        case _ => bindExpr(e, scope, aggs, entries)
+    }
+
+    ///
+    /// IN (SELECT …), EXISTS and scalar subqueries.
+    ///
+    def bindSubqueryExpr(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ {r, Fail} = match e {
         case Expr.InSelect(neg, a, q) =>
             let sub = subquery(q, scope, entries);
             if (Vector.length(sub#columns) != 1) Fail.fail(SqlError.Runtime("sub-select returns ${Vector.length(sub#columns)} columns - expected 1"))
@@ -949,11 +1121,7 @@ pub mod SqlSlop.Plan {
             let sub = subquery(q, scope, entries);
             if (Vector.length(sub#columns) != 1) Fail.fail(SqlError.Runtime("sub-select returns ${Vector.length(sub#columns)} columns - expected 1"))
             else BExpr.ScalarSub(sub#plan, envRefMax(sub#plan, scope#envWidth, scope#envWidth + scope#width))
-        case Expr.Collate(a, name) => match Eval.collationFromName(name) {
-            case Some(co) => BExpr.Collate(bindExpr(a, scope, aggs, entries), co, true)
-            case None     => Fail.fail(SqlError.Runtime("no such collation sequence: ${name}"))
-        }
-        case Expr.Glob(neg, a, pat) => BExpr.Glob(neg, bindExpr(a, scope, aggs, entries), bindExpr(pat, scope, aggs, entries))
+        case _ => bindExpr(e, scope, aggs, entries)
     }
 
     ///

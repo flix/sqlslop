@@ -17,9 +17,11 @@ pub mod SqlSlop.Exec {
     use SqlSlop.Plan.Access
     use SqlSlop.Plan.AggSpec
     use SqlSlop.Plan.BExpr
+    use SqlSlop.Plan.Frame
     use SqlSlop.Plan.Plan
     use SqlSlop.Plan.Query
     use SqlSlop.Plan.Relation
+    use SqlSlop.Plan.WinSpec
     use SqlSlop.Record
     use SqlSlop.Schema
     use SqlSlop.Schema.Affinity
@@ -108,6 +110,7 @@ pub mod SqlSlop.Exec {
         case Plan.Compound(a, op, b)                       => execCompound(a, op, b, env)
         case Plan.Aggregate(child, width, keys, specs)     => execAggregate(child, width, keys, specs, env)
         case Plan.Sort(child, keys)                        => execSort(child, keys, env)
+        case Plan.Window(child, width, specs)              => execWindow(child, width, specs, env)
         case Plan.Project(child, exprs)                    => execProject(child, exprs, env)
         case Plan.Distinct(child)                          => execDistinct(child, env)
         case Plan.Limit(child, limit, offset)              => execLimit(child, limit, offset, env)
@@ -286,6 +289,172 @@ pub mod SqlSlop.Exec {
         MutList.sortWith((a, b) -> compareKeys(flags, fst(a), fst(b)), buf);
         MutList.forEach(pair -> Emit.emit(snd(pair)), buf)
     }
+
+    ///
+    /// Window functions: materialises the input, and for each window call
+    /// orders the rows by its partition and order keys, splits them into
+    /// partitions and computes one value per row. Output rows are the input
+    /// rows (in the first window's order) followed by one value per call.
+    ///
+    def execWindow(child: Plan, width: Int32, specs: List[WinSpec], env: Row): Unit \ {Emit[Row], Pager, Fail} = region rc {
+        let buf = MutList.empty(rc);
+        run {
+            execute(child, env)
+        } with handler Emit {
+            def emit(row, k) = { MutList.push(row, buf); k() }
+        };
+        let rows = MutList.toVector(buf);
+        let n = Vector.length(rows);
+        let _ = width;
+        let results = List.map(spec -> windowColumn(spec, rows, env), specs);
+        let order = match List.head(results) { case Some((perm, _)) => perm case None => Vector.range(0, n) };
+        Vector.forEach(i -> Emit.emit(Vector.append(Vector.get(i, rows), List.toVector(List.map(r -> Vector.get(i, snd(r)), results)))), order)
+    }
+
+    ///
+    /// Evaluates one window call over all rows: returns the row order it
+    /// used (indices sorted by partition then order keys) and a value per
+    /// original row index.
+    ///
+    def windowColumn(spec: WinSpec, rows: Vector[Row], env: Row): (Vector[Int32], Vector[Value]) \ {Pager, Fail} = region rc {
+        let n = Vector.length(rows);
+        let pkeys = Vector.map(row -> List.map(e -> Eval.normalizeKeyWith(collationFor(e), eval(e, row, env)), spec#partitionBy), rows);
+        let okeys = Vector.map(row -> List.map(k -> { let (e, _, _) = k; eval(e, row, env) }, spec#orderBy), rows);
+        let pflags = List.map(_ -> (true, true, Collation.Binary), spec#partitionBy);
+        let oflags = List.map(k -> { let (e, asc, nf) = k; (asc, nf, collationFor(e)) }, spec#orderBy);
+        let sorted = MutList.empty(rc);
+        Vector.forEach(i -> MutList.push(i, sorted), Vector.range(0, n));
+        MutList.sortWith((i, j) -> {
+            let c = compareKeys(pflags, Vector.get(i, pkeys), Vector.get(j, pkeys));
+            if (c != Comparison.EqualTo) c else {
+                let c2 = compareKeys(oflags, Vector.get(i, okeys), Vector.get(j, okeys));
+                if (c2 != Comparison.EqualTo) c2 else Order.compare(i, j)
+            }
+        }, sorted);
+        let perm = MutList.toVector(sorted);
+        let out = Array.init(rc, _ -> Value.Null, n);
+        // split the permutation into partitions (runs of equal partition keys)
+        def partitions(start, acc) = {
+            if (start >= n) List.reverse(acc)
+            else {
+                def extend(k) = if (k < n and compareKeys(pflags, Vector.get(Vector.get(start, perm), pkeys), Vector.get(Vector.get(k, perm), pkeys)) == Comparison.EqualTo) extend(k + 1) else k;
+                let end = extend(start + 1);
+                partitions(end, Vector.slice(start = start, end = end, perm) :: acc)
+            }
+        };
+        List.forEach(part -> windowPartition(spec, rows, okeys, oflags, part, env, (pos, v) -> Array.put(v, Vector.get(pos, part), out)), partitions(0, Nil));
+        (perm, Array.toVector(out))
+    }
+
+    ///
+    /// Computes the window value for every row of one partition (`part` is
+    /// the row indices in window order), handing each (position, value) to `put`.
+    ///
+    def windowPartition(spec: WinSpec, rows: Vector[Row], okeys: Vector[List[Value]], oflags: List[(Bool, Bool, Collation)], part: Vector[Int32], env: Row, put: (Int32, Value) -> Unit \ ef): Unit \ {ef, Pager, Fail} =
+        let m = Vector.length(part);
+        let rowAt = pos -> Vector.get(Vector.get(pos, part), rows);
+        // peer groups: first and last position with equal order keys, and the group number (1-based)
+        let samePeers = pos -> pos > 0 and compareKeys(oflags, Vector.get(Vector.get(pos - 1, part), okeys), Vector.get(Vector.get(pos, part), okeys)) == Comparison.EqualTo;
+        let (firstPeer, groupNo) = {
+            def go(pos, gs, g, fp, gn) = if (pos >= m) (List.reverse(fp), List.reverse(gn)) else {
+                let gs1 = if (samePeers(pos)) gs else pos;
+                let g1 = if (samePeers(pos)) g else g + 1;
+                go(pos + 1, gs1, g1, gs1 :: fp, g1 :: gn)
+            };
+            let (fp, gn) = go(0, 0, 0, Nil, Nil);
+            (List.toVector(fp), List.toVector(gn))
+        };
+        let lastPeer = {
+            def go(pos, ge, acc) = if (pos < 0) List.toVector(acc) else {
+                let ge1 = if (pos < m - 1 and Vector.get(pos + 1, firstPeer) == Vector.get(pos, firstPeer)) ge else pos;
+                go(pos - 1, ge1, ge1 :: acc)
+            };
+            go(m - 1, m - 1, Nil)
+        };
+        let frameStart = pos -> match spec#frameStart {
+            case Frame.UnboundedPreceding => 0
+            case Frame.CurrentRow         => if (spec#rows) pos else Vector.get(pos, firstPeer)
+            case Frame.Preceding(k)       => Int32.max(0, pos - Int64.clampToInt32(min = 0, max = Int32.maxValue(), k))
+            case Frame.Following(k)       => pos + Int64.clampToInt32(min = 0, max = Int32.maxValue(), k)
+            case Frame.UnboundedFollowing => m
+        };
+        let frameEnd = pos -> match spec#frameEnd {
+            case Frame.UnboundedFollowing => m - 1
+            case Frame.CurrentRow         => if (spec#rows) pos else Vector.get(pos, lastPeer)
+            case Frame.Following(k)       => Int32.min(m - 1, pos + Int64.clampToInt32(min = 0, max = Int32.maxValue(), k))
+            case Frame.Preceding(k)       => pos - Int64.clampToInt32(min = 0, max = Int32.maxValue(), k)
+            case Frame.UnboundedPreceding => -1
+        };
+        let argAt = (i, pos) -> match List.nth(i, spec#args) { case Some(e) => eval(e, rowAt(pos), env) case None => Value.Null };
+        let intArg = (i, pos, default) -> match List.nth(i, spec#args) {
+            case Some(e) => Option.getWithDefault(default, Eval.castInt(eval(e, rowAt(pos), env)))
+            case None => default
+        };
+        let positions = Vector.range(0, m);
+        match spec#name {
+            case "row_number"   => Vector.forEach(pos -> put(pos, Value.Integer(Int32.toInt64(pos + 1))), positions)
+            case "rank"         => Vector.forEach(pos -> put(pos, Value.Integer(Int32.toInt64(Vector.get(pos, firstPeer) + 1))), positions)
+            case "dense_rank"   => Vector.forEach(pos -> put(pos, Value.Integer(Int32.toInt64(Vector.get(pos, groupNo)))), positions)
+            case "percent_rank" => Vector.forEach(pos -> put(pos, Value.Real(if (m <= 1) 0.0f64 else Int32.toFloat64(Vector.get(pos, firstPeer)) / Int32.toFloat64(m - 1))), positions)
+            case "cume_dist"    => Vector.forEach(pos -> put(pos, Value.Real(Int32.toFloat64(Vector.get(pos, lastPeer) + 1) / Int32.toFloat64(m))), positions)
+            case "ntile"        => Vector.forEach(pos -> {
+                let buckets = Int64.clampToInt32(min = 1, max = Int32.maxValue(), intArg(0, pos, 1i64));
+                let size = m / buckets;
+                let large = Int32.remainder(m, buckets);
+                let smallStart = large * (size + 1);
+                let bucket = if (pos < smallStart) pos / (size + 1) + 1 else if (size == 0) large + 1 else large + (pos - smallStart) / size + 1;
+                put(pos, Value.Integer(Int32.toInt64(bucket)))
+            }, positions)
+            case "lag"          => Vector.forEach(pos -> {
+                let off = Int64.clampToInt32(min = 0, max = Int32.maxValue(), intArg(1, pos, 1i64));
+                put(pos, if (pos - off >= 0) argAt(0, pos - off) else argAt(2, pos))
+            }, positions)
+            case "lead"         => Vector.forEach(pos -> {
+                let off = Int64.clampToInt32(min = 0, max = Int32.maxValue(), intArg(1, pos, 1i64));
+                put(pos, if (pos + off < m) argAt(0, pos + off) else argAt(2, pos))
+            }, positions)
+            case "first_value"  => Vector.forEach(pos -> { let s0 = frameStart(pos); put(pos, if (s0 <= frameEnd(pos) and s0 < m) argAt(0, s0) else Value.Null) }, positions)
+            case "last_value"   => Vector.forEach(pos -> { let e0 = frameEnd(pos); put(pos, if (frameStart(pos) <= e0 and e0 >= 0) argAt(0, Int32.min(e0, m - 1)) else Value.Null) }, positions)
+            case "nth_value"    => Vector.forEach(pos -> {
+                let nth = Int64.clampToInt32(min = 1, max = Int32.maxValue(), intArg(1, pos, 1i64));
+                let s0 = frameStart(pos);
+                let target = s0 + nth - 1;
+                put(pos, if (s0 <= frameEnd(pos) and target <= frameEnd(pos) and target < m) argAt(0, target) else Value.Null)
+            }, positions)
+            case _ => windowAggregate(spec, rowAt, frameStart, frameEnd, m, env, put)
+        }
+
+    ///
+    /// An aggregate over each row's frame. When the frame always starts at
+    /// the partition start, the accumulator is fed incrementally; otherwise
+    /// it is rebuilt per row.
+    ///
+    def windowAggregate(spec: WinSpec, rowAt: Int32 -> Row, frameStart: Int32 -> Int32, frameEnd: Int32 -> Int32, m: Int32, env: Row, put: (Int32, Value) -> Unit \ ef): Unit \ {ef, Pager, Fail} =
+        let agg = { name = spec#name, arg = match spec#args { case a :: _ => Some(a) case Nil => None }, distinct = false,
+                    separator = match spec#args { case _ :: sep :: _ => Some(sep) case _ => None } };
+        let aggSpec = if (spec#name == "count" and List.isEmpty(spec#args)) countStar() else agg;
+        let positions = Vector.range(0, m);
+        if (spec#frameStart == Frame.UnboundedPreceding) {
+            // incremental: the frame end never moves backwards
+            def go(pos, fed, state) = {
+                if (pos >= m) ()
+                else {
+                    let e0 = Int32.min(frameEnd(pos), m - 1);
+                    def feed(i, st) = if (i > e0) (i, st) else feed(i + 1, fst(step(aggSpec, st, rowAt(i), env)));
+                    let (fed1, state1) = feed(fed, state);
+                    put(pos, finish(fst(state1)));
+                    go(pos + 1, fed1, state1)
+                }
+            };
+            go(0, 0, initial(aggSpec))
+        } else {
+            Vector.forEach(pos -> {
+                let s0 = Int32.max(0, frameStart(pos));
+                let e0 = Int32.min(frameEnd(pos), m - 1);
+                def feed(i, st) = if (i > e0) st else feed(i + 1, fst(step(aggSpec, st, rowAt(i), env)));
+                put(pos, finish(fst(feed(s0, initial(aggSpec)))))
+            }, positions)
+        }
 
     ///
     /// The collation an expression sorts or groups under: an explicit or
@@ -628,6 +797,7 @@ pub mod SqlSlop.Exec {
         case BExpr.ExistsSub(neg, sub, _)  => Eval.ofBool(not List.isEmpty(subRows(sub, row, env)) != neg)
         case BExpr.ScalarSub(sub, _)       => firstValue(subRows(sub, row, env))
         case BExpr.Collate(a, _, _)        => eval(a, row, env)
+        case BExpr.WinRef(_)               => bug!("unresolved window function placeholder")
         case BExpr.Glob(neg, a, p)         => match (Eval.toText(eval(a, row, env)), Eval.toText(eval(p, row, env))) {
             case (Some(subject), Some(pattern)) => Eval.ofBool(Eval.glob(pattern, subject) != neg)
             case _ => Value.Null
