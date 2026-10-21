@@ -40,7 +40,7 @@ def derivedViews(): Unit \ Assert =
         Schema.tablesAndViews(Schema.load()) |> List.map(e -> e#name) |> List.sort
     } with Pager.runWithBytes(Fixtures.bytes(Fixtures.joins()))
       with Fail.toResult;
-    Assert.assertEq(expected = Ok("a" :: "ab" :: "ab2" :: "b" :: Nil), result)
+    Assert.assertEq(expected = Ok("a" :: "ab" :: "ab2" :: "b" :: "c" :: Nil), result)
 
 @Test
 def derivedTables(): Unit \ Assert =

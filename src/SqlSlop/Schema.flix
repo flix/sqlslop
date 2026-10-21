@@ -60,7 +60,9 @@ pub mod SqlSlop.Schema {
         columns = Vector[(String, Bool)],
         partial = Bool,
         // true when every column is ordered by the BINARY collation
-        binary = Bool
+        binary = Bool,
+        // the collating sequence name of each column (index clause, else the column's), upper case; None = BINARY
+        collations = Vector[Option[String]]
     }
 
     pub type alias Entry = {
@@ -164,42 +166,69 @@ pub mod SqlSlop.Schema {
                         if (List.isEmpty(t#primaryKey)) None
                         else Some({ name = e#name, table = t#name, rootPage = e#rootPage, unique = true,
                                     columns = List.map(c -> (c, true), t#primaryKey) |> List.toVector, partial = false,
-                                    binary = List.forAll(c -> isBinary(columnCollation(c, t)), t#primaryKey) })
+                                    binary = List.forAll(c -> isBinary(columnCollation(c, t)), t#primaryKey),
+                                    collations = List.map(c -> normalCollation(columnCollation(c, t)), t#primaryKey) |> List.toVector })
                 }
             case Some(sql) => match Parser.parseStatement(sql) {
                 case Stmt.CreateIndex(ci) =>
                     let table = Option.map(tableInfo, findTable(ci#table, entries));
+                    // `col COLLATE x` parses as a collated expression; treat it as the column with that collation
+                    let plain = c -> {
+                        let (ex, asc, co) = c;
+                        match ex {
+                            case Expr.Collate(Expr.Column(None, name), nm) => (Expr.Column(None, name), asc, Some(nm))
+                            case _ => (ex, asc, co)
+                        }
+                    };
                     let columns = List.map(c -> {
-                        let (ex, asc, _) = c;
+                        let (ex, asc, _) = plain(c);
                         match ex {
                             case Expr.Column(None, name) => (name, asc)
                             case other => Fail.unsupported("index ${e#name} on expression ${SqlSlop.Sql.Ast.exprToSql(other)}")
                         }
                     }, ci#columns) |> List.toVector;
-                    let binary = List.forAll(c -> {
-                        let (ex, _, co) = c;
+                    let binary = List.forAll(c0 -> {
+                        let (ex, _, co) = plain(c0);
                         let colCo = match (ex, table) {
                             case (Expr.Column(None, name), Some(t)) => columnCollation(name, t)
                             case _ => None
                         };
                         isBinary(co) and isBinary(colCo)
                     }, ci#columns);
+                    let collations = List.map(c0 -> {
+                        let (ex, _, co) = plain(c0);
+                        let colCo = match (ex, table) {
+                            case (Expr.Column(None, name), Some(t)) => columnCollation(name, t)
+                            case _ => None
+                        };
+                        normalCollation(match co { case Some(x) => Some(x) case None => colCo })
+                    }, ci#columns) |> List.toVector;
                     Some({ name = ci#name, table = ci#table, rootPage = e#rootPage, unique = ci#unique,
-                           columns = columns, partial = not Option.isEmpty(ci#partial), binary = binary })
+                           columns = columns, partial = not Option.isEmpty(ci#partial), binary = binary, collations = collations })
                 case _ => Fail.corrupt("schema entry ${e#name} is not a CREATE INDEX statement")
             }
         }
 
     ///
-    /// The indexes of table `name` that seeks can use: binary collation,
-    /// not partial, all columns ascending and resolvable.
+    /// The indexes of table `name` that seeks can use: a known collation
+    /// (BINARY, NOCASE or RTRIM) on every column, not partial, all columns
+    /// ascending and resolvable.
     ///
     pub def usableIndexes(name: String, entries: List[Entry]): List[Index] \ Fail =
         let lower = String.toLowerCase(name);
         indexes(entries)
             |> List.filter(e -> String.toLowerCase(e#tblName) == lower)
             |> List.filterMap(e -> indexInfo(e, entries))
-            |> List.filter(i -> i#binary and not i#partial and Vector.forAll(snd, i#columns))
+            |> List.filter(i -> not i#partial and Vector.forAll(snd, i#columns)
+                and Vector.forAll(c -> Option.forAll(n -> n == "NOCASE" or n == "RTRIM", c), i#collations))
+
+    ///
+    /// Upper-cases a collation name; BINARY (the default) becomes `None`.
+    ///
+    pub def normalCollation(co: Option[String]): Option[String] = match co {
+        case Some(c) => if (String.toUpperCase(c) == "BINARY") None else Some(String.toUpperCase(c))
+        case None    => None
+    }
 
     def columnCollation(name: String, t: Table): Option[String] =
         Option.flatMap(i -> (Vector.get(i, t#columns))#collation, columnIndex(name, t))

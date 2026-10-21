@@ -57,6 +57,10 @@ pub mod SqlSlop.Sql.Ast {
         case Exists(Bool, Select)
         // scalar subquery: first column of the first row, NULL if none
         case Scalar(Select)
+        // expression with an explicit collating sequence
+        case Collate(Expr, String)
+        // negated, subject, pattern
+        case Glob(Bool, Expr, Expr)
     }
 
     pub enum ResultColumn {
@@ -115,8 +119,8 @@ pub mod SqlSlop.Sql.Ast {
         filter = Option[Expr],
         groupBy = List[Expr],
         having = Option[Expr],
-        // expression and ascending flag; on a compound, applies to the whole
-        orderBy = List[(Expr, Bool)],
+        // expression, ascending flag, NULLS FIRST (true) / LAST (false) if given; on a compound, applies to the whole
+        orderBy = List[(Expr, Bool, Option[Bool])],
         limit = Option[Expr],
         offset = Option[Expr],
         // set operations with further SELECTs, left to right
@@ -197,6 +201,8 @@ pub mod SqlSlop.Sql.Ast {
         case Expr.InSelect(neg, a, q) => "(${exprToSql(a)} ${if (neg) "NOT " else ""}IN (${selectToSql(q)}))"
         case Expr.Exists(neg, q)      => "${if (neg) "NOT " else ""}EXISTS (${selectToSql(q)})"
         case Expr.Scalar(q)           => "(${selectToSql(q)})"
+        case Expr.Collate(a, c)       => "(${exprToSql(a)} COLLATE ${c})"
+        case Expr.Glob(neg, a, p)     => "(${exprToSql(a)} ${if (neg) "NOT " else ""}GLOB ${exprToSql(p)})"
     }
 
     ///
@@ -224,6 +230,8 @@ pub mod SqlSlop.Sql.Ast {
         case Expr.InSelect(_, a, _)      => containsAggregate(a)
         case Expr.Exists(_, _)           => false
         case Expr.Scalar(_)              => false
+        case Expr.Collate(a, _)          => containsAggregate(a)
+        case Expr.Glob(_, a, p)          => containsAggregate(a) or containsAggregate(p)
     }
 
     ///
@@ -265,7 +273,11 @@ pub mod SqlSlop.Sql.Ast {
         let group = if (List.isEmpty(s#groupBy)) "" else " GROUP BY ${exprList(s#groupBy)}";
         let having = match s#having { case Some(e) => " HAVING ${exprToSql(e)}" case None => "" };
         let order = if (List.isEmpty(s#orderBy)) "" else
-            " ORDER BY " + (List.map(o -> "${exprToSql(fst(o))} ${if (snd(o)) "ASC" else "DESC"}", s#orderBy) |> List.join(", "));
+            " ORDER BY " + (List.map(o -> {
+                let (e, asc, nulls) = o;
+                let nullsText = match nulls { case Some(true) => " NULLS FIRST" case Some(false) => " NULLS LAST" case None => "" };
+                "${exprToSql(e)} ${if (asc) "ASC" else "DESC"}${nullsText}"
+            }, s#orderBy) |> List.join(", "));
         let limit = match s#limit { case Some(e) => " LIMIT ${exprToSql(e)}" case None => "" };
         let offset = match s#offset { case Some(e) => " OFFSET ${exprToSql(e)}" case None => "" };
         let compounds = List.map(t -> match t {

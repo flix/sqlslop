@@ -22,7 +22,8 @@ milestones.
 | M10 subqueries in expressions: `IN (SELECT …)`, `EXISTS`, scalar, uncorrelated and correlated | done |
 | M11 compound `SELECT` (`UNION [ALL]`, `INTERSECT`, `EXCEPT`), `VALUES`, `RIGHT`/`FULL OUTER JOIN` | done |
 | M12 common table expressions and `WITH RECURSIVE` | done |
-| M13 `GLOB`, collations, `NULLS FIRST/LAST`, more functions, date/time functions | next |
+| M13 `GLOB`, collations (`NOCASE`/`RTRIM`, index seeks included), `NULLS FIRST/LAST`, `IS DISTINCT FROM`, `printf`, `iif`, date/time functions | done |
+| M14 window functions | next |
 
 ## Usage
 
@@ -221,7 +222,14 @@ avg, min, max, group_concat` (also `DISTINCT` inside them), `ORDER BY` (by
 expression, alias or column number), `LIMIT`/`OFFSET`, the expression
 grammar below, and the scalar functions `length, upper, lower, abs,
 coalesce, ifnull, nullif, typeof, substr, instr, trim, ltrim, rtrim, round,
-hex, replace, quote, min, max`. `WHERE` conjuncts are pushed to the earliest
+hex, replace, quote, min, max, iif, sign, unicode, char, printf/format`
+(`%d %i %s %f %x %X %%` with flags, width and precision) and the date/time
+functions `date, time, datetime, julianday, unixepoch, strftime` (formats
+`YYYY-MM-DD[ HH:MM[:SS[.SSS]]]`, `HH:MM[:SS]` or a Julian day; modifiers
+`±N days|hours|minutes|seconds|months|years`, `start of day|month|year`,
+`weekday N`, `unixepoch`; no `now`, no time zones). Comparisons, `ORDER BY`
+and `GROUP BY` honour `COLLATE BINARY|NOCASE|RTRIM`, explicit or from the
+column, and an index with a matching collation serves the seek. `WHERE` conjuncts are pushed to the earliest
 table they can be evaluated at. Access paths, chosen per table: `rowid = k`
 is a table b-tree seek; an equality prefix of an index's columns plus an
 optional `<`/`<=`/`>`/`>=`/`BETWEEN` range on the next column is an index
@@ -244,9 +252,11 @@ the CTE; rows are produced breadth-first from a queue. A LIMIT on the body stops
 it; without one, a million rows is an error rather than a hang.
 [WHERE e] [GROUP BY e, ...] [HAVING e] [ORDER BY e [ASC|DESC], ...] [LIMIT n [OFFSET m]]
 e: literals, t.c, unary - + NOT, || * / % + - < <= > >= = != IS [NOT] AND OR,
-   IS [NOT] NULL, [NOT] IN (...), [NOT] IN (SELECT ...), [NOT] EXISTS (SELECT ...),
-   (SELECT ...) as a scalar, [NOT] LIKE p [ESCAPE c], [NOT] BETWEEN a AND b,
-   CASE, CAST(e AS type), f(args), count(*)
+   IS [NOT] NULL, IS [NOT] DISTINCT FROM, [NOT] IN (...), [NOT] IN (SELECT ...),
+   [NOT] EXISTS (SELECT ...), (SELECT ...) as a scalar, [NOT] LIKE p [ESCAPE c],
+   [NOT] GLOB p, [NOT] BETWEEN a AND b, e COLLATE name, CASE, CAST(e AS type),
+   f(args), count(*)
+ORDER BY e [ASC|DESC] [NULLS FIRST|LAST]
 CREATE TABLE with inline and table-level constraints (FOREIGN KEY, CHECK, DEFAULT,
    COLLATE, ON CONFLICT clauses are parsed and ignored), WITHOUT ROWID detected
 CREATE [UNIQUE] INDEX ... ON t (cols) [WHERE e]

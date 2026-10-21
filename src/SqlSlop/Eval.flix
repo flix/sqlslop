@@ -12,6 +12,52 @@ pub mod SqlSlop.Eval {
     use SqlSlop.SqlError.SqlError
     use SqlSlop.Value.Value
 
+    // ---- collations ----------------------------------------------------
+
+    ///
+    /// The built-in collating sequences.
+    ///
+    pub enum Collation with Eq, Order, ToString {
+        case Binary
+        case NoCase
+        case RTrim
+    }
+
+    pub def collationFromName(name: String): Option[Collation] = match String.toUpperCase(name) {
+        case "BINARY" => Some(Collation.Binary)
+        case "NOCASE" => Some(Collation.NoCase)
+        case "RTRIM"  => Some(Collation.RTrim)
+        case _        => None
+    }
+
+    ///
+    /// The text as the collation sees it: case-folded (ASCII) for NOCASE,
+    /// trailing spaces removed for RTRIM.
+    ///
+    pub def collationKey(c: Collation, s: String): String = match c {
+        case Collation.Binary => s
+        case Collation.NoCase => String.map(foldCase, s)
+        case Collation.RTrim  => String.dropWhileRight(ch -> ch == ' ', s)
+    }
+
+    ///
+    /// Compares under a collation: only text is affected.
+    ///
+    pub def compareWith(c: Collation, a: Value, b: Value): Comparison = match (c, a, b) {
+        case (Collation.Binary, _, _) => compare(a, b)
+        case (_, Value.Text(x), Value.Text(y)) => Order.compare(collationKey(c, x), collationKey(c, y))
+        case _ => compare(a, b)
+    }
+
+    ///
+    /// Normalises a value for grouping under a collation.
+    ///
+    pub def normalizeKeyWith(c: Collation, v: Value): Value = match (c, v) {
+        case (Collation.Binary, _) => normalizeKey(v)
+        case (_, Value.Text(s))    => Value.Text(collationKey(c, s))
+        case _                     => normalizeKey(v)
+    }
+
     // ---- comparison ----------------------------------------------------
 
     ///
@@ -185,14 +231,19 @@ pub mod SqlSlop.Eval {
     /// Renders a real the way SQLite does (`%!.15g`): at most 15 significant
     /// digits, always a decimal point, exponent form outside 1e-4..1e15.
     ///
-    pub def realToText(r: Float64): String =
+    pub def realToText(r: Float64): String = realToTextDigits(r, 15)
+
+    ///
+    /// Renders a real with at most `digits` significant digits (`%!.Ng`).
+    ///
+    pub def realToTextDigits(r: Float64, digits: Int32): String =
         if (Float64.isNan(r)) "null"
         else if (r == Float64.positiveInfinity()) "Inf"
         else if (r == Float64.negativeInfinity()) "-Inf"
         else if (r >= 0.0f64 and r <= 0.0f64) "0.0"  // SQLite prints -0.0 as 0.0
         else {
-            let (negative, digits, exp10) = decimalDigits(Float64.abs(r));
-            let (d15, e15) = roundDigits(digits, exp10, 15);
+            let (negative, ds, exp10) = decimalDigits(Float64.abs(r));
+            let (d15, e15) = roundDigits(ds, exp10, digits);
             let sign = if (negative or r < 0.0f64) "-" else "";
             // e15 is the exponent of the first digit: value = 0.d15 * 10^e15 => leading digit exponent e15 - 1
             let lead = e15 - 1;
@@ -452,6 +503,51 @@ pub mod SqlSlop.Eval {
         };
         go(0, 0)
 
+    ///
+    /// `subject GLOB pattern`: `*` any sequence, `?` one character, `[…]` a
+    /// set with ranges and `^`/`!` negation; case-sensitive.
+    ///
+    pub def glob(pattern: String, subject: String): Bool =
+        let p = String.toVector(pattern);
+        let s = String.toVector(subject);
+        let pn = Vector.length(p);
+        let sn = Vector.length(s);
+        // does the class starting after '[' at pi match c? returns (matched, index after ']')
+        def classMatch(pi, c) = {
+            let (negate, start) = if (pi < pn and (Vector.get(pi, p) == '^' or Vector.get(pi, p) == '!')) (true, pi + 1) else (false, pi);
+            def scan(i, firstItem, found) = {
+                if (i >= pn) (false, pn)
+                else {
+                    let pc = Vector.get(i, p);
+                    if (pc == ']' and not firstItem) (found != negate, i + 1)
+                    else if (i + 2 < pn and Vector.get(i + 1, p) == '-' and Vector.get(i + 2, p) != ']')
+                        scan(i + 3, false, found or (c >= pc and c <= Vector.get(i + 2, p)))
+                    else scan(i + 1, false, found or c == pc)
+                }
+            };
+            scan(start, true, false)
+        };
+        def go(pi, si) = {
+            if (pi >= pn) si >= sn
+            else {
+                let pc = Vector.get(pi, p);
+                if (pc == '*') {
+                    def star(k) = if (k > sn) false else if (go(pi + 1, k)) true else star(k + 1);
+                    star(si)
+                }
+                else if (pc == '?') si < sn and go(pi + 1, si + 1)
+                else if (pc == '[') {
+                    if (si >= sn) false
+                    else {
+                        let (ok, next) = classMatch(pi + 1, Vector.get(si, s));
+                        ok and go(next, si + 1)
+                    }
+                }
+                else si < sn and pc == Vector.get(si, s) and go(pi + 1, si + 1)
+            }
+        };
+        go(0, 0)
+
     def foldCase(c: Char): Char = match String.indexOf(substr = Char.toString(c), upperAscii()) {
         case Some(i) if c >= 'A' and c <= 'Z' => String.charAt(i, lowerAscii())
         case _ => c
@@ -492,6 +588,7 @@ pub mod SqlSlop.Eval {
         case ("substr", s :: start :: len :: Nil) => substr(s, start, Some(len))
         case ("substring", s :: start :: Nil) => substr(s, start, None)
         case ("substring", s :: start :: len :: Nil) => substr(s, start, Some(len))
+        case ("instr", Value.Blob(hay) :: Value.Blob(needle) :: Nil) => Value.Integer(Int32.toInt64(blobIndexOf(needle, hay) + 1))
         case ("instr", a :: b :: Nil) => match (toText(a), toText(b)) {
             case (Some(x), Some(y)) => Value.Integer(Int32.toInt64(Option.getWithDefault(-1, String.indexOf(substr = y, x)) + 1))
             case _ => Value.Null
@@ -516,8 +613,128 @@ pub mod SqlSlop.Eval {
         case ("min", _ :: _ :: _) => extremum(args, Comparison.LessThan)
         case ("max", _ :: _ :: _) => extremum(args, Comparison.GreaterThan)
         case ("quote", v :: Nil) => Value.Text(SqlSlop.Value.show(v))
+        case ("iif", c :: a :: b :: Nil) => if (truth(c) == Some(true)) a else b
+        case ("sign", v :: Nil) => match v {
+            case Value.Integer(i) => Value.Integer(if (i > 0i64) 1i64 else if (i < 0i64) -1i64 else 0i64)
+            case Value.Real(r)    => Value.Integer(if (r > 0.0f64) 1i64 else if (r < 0.0f64) -1i64 else 0i64)
+            case _                => Value.Null
+        }
+        case ("unicode", v :: Nil) => match toText(v) {
+            case Some(t) if not String.isEmpty(t) => Value.Integer(Int32.toInt64(Char.toBmpCodePoint(String.charAt(0, t))))
+            case _ => Value.Null
+        }
+        case ("char", _) => Value.Text(List.foldLeft((acc, v) -> match v {
+            case Value.Integer(i) => acc + CodePoint.toString(Int64.clampToInt32(min = 0, max = 1114111, i))
+            case _ => acc
+        }, "", args))
+        case ("printf", fmt :: rest) => printf(fmt, rest)
+        case ("format", fmt :: rest) => printf(fmt, rest)
+        case ("date", v :: mods) => dateFn(v, mods, dt -> Value.Text(SqlSlop.DateTime.dateString(dt)))
+        case ("time", v :: mods) => dateFn(v, mods, dt -> Value.Text(SqlSlop.DateTime.timeString(dt)))
+        case ("datetime", v :: mods) => dateFn(v, mods, dt -> Value.Text(SqlSlop.DateTime.dateTimeString(dt)))
+        case ("julianday", v :: mods) => dateFn(v, mods, dt -> Value.Real(SqlSlop.DateTime.julianDay(dt)))
+        case ("unixepoch", v :: mods) => dateFn(v, mods, dt -> Value.Integer(SqlSlop.DateTime.unixEpoch(dt)))
+        case ("strftime", f :: v :: mods) => match toText(f) {
+            case None => Value.Null
+            case Some(format) => dateFn(v, mods, dt -> match SqlSlop.DateTime.strftime(format, dt) {
+                case Some(text) => Value.Text(text)
+                case None       => Value.Null
+            })
+        }
         case ("sqlite_version", Nil) => Value.Text("3.0.0-sqlslop")
         case _ => Fail.fail(SqlError.Runtime("no such function: ${name}/${List.length(args)}"))
+    }
+
+    def blobIndexOf(needle: Vector[Int8], hay: Vector[Int8]): Int32 =
+        let n = Vector.length(needle);
+        let h = Vector.length(hay);
+        def matches(i, j) = if (j >= n) true else if (Vector.get(i + j, hay) == Vector.get(j, needle)) matches(i, j + 1) else false;
+        def go(i) = if (i + n > h) -1 else if (matches(i, 0)) i else go(i + 1);
+        if (n == 0) 0 else go(0)
+
+    def dateFn(v: Value, mods: List[Value], out: SqlSlop.DateTime.Dt -> Value): Value = match SqlSlop.DateTime.resolve(v, mods) {
+        case Some(dt) => out(dt)
+        case None     => Value.Null
+    }
+
+    ///
+    /// `printf(format, args…)`: %d %i %s %f %x %X %% with `-`/`0` flags,
+    /// width and precision. Missing arguments read as NULL.
+    ///
+    def printf(fmtV: Value, args: List[Value]): Value = match toText(fmtV) {
+        case None => Value.Null
+        case Some(fmt) =>
+            let n = String.length(fmt);
+            def go(i, rest, acc) = {
+                if (i >= n) Value.Text(acc)
+                else {
+                    let c = String.charAt(i, fmt);
+                    if (c != '%') go(i + 1, rest, acc + Char.toString(c))
+                    else if (i + 1 < n and String.charAt(i + 1, fmt) == '%') go(i + 2, rest, acc + "%")
+                    else {
+                        // flags, width, precision, conversion
+                        def flags(j, left, zero) = if (j < n and String.charAt(j, fmt) == '-') flags(j + 1, true, zero) else if (j < n and String.charAt(j, fmt) == '0') flags(j + 1, left, true) else (j, left, zero);
+                        let (j1, left, zero) = flags(i + 1, false, false);
+                        def num(j, acc0) = if (j < n and Char.isAsciiDigit(String.charAt(j, fmt))) num(j + 1, acc0 * 10 + Option.getWithDefault(0, Char.getNumericValue(String.charAt(j, fmt)))) else (j, acc0);
+                        let (j2, width) = num(j1, 0);
+                        let (j3, precision) = if (j2 < n and String.charAt(j2, fmt) == '.') { let (j, pr) = num(j2 + 1, 0); (j, Some(pr)) } else (j2, None);
+                        if (j3 >= n) Value.Null
+                        else {
+                            let (arg, more) = match rest { case a :: r => (a, r) case Nil => (Value.Null, Nil) };
+                            let body = match String.charAt(j3, fmt) {
+                                case 'd' => Some(intText(arg))
+                                case 'i' => Some(intText(arg))
+                                case 's' => Some(match precision { case Some(pr) => String.takeLeft(pr, Option.getWithDefault("", toText(arg))) case None => Option.getWithDefault("", toText(arg)) })
+                                case 'f' => Some(fixedText(arg, Option.getWithDefault(6, precision)))
+                                case 'x' => Some(hexText(arg, false))
+                                case 'X' => Some(hexText(arg, true))
+                                case _   => None
+                            };
+                            match body {
+                                case None => Value.Null
+                                case Some(text) =>
+                                    let padded =
+                                        if (String.length(text) >= width) text
+                                        else if (left) String.padRight(width, ' ', text)
+                                        else if (zero and String.startsWith(prefix = "-", text)) "-" + String.padLeft(width - 1, '0', String.dropLeft(1, text))
+                                        else if (zero) String.padLeft(width, '0', text)
+                                        else String.padLeft(width, ' ', text);
+                                    go(j3 + 1, more, acc + padded)
+                            }
+                        }
+                    }
+                }
+            };
+            go(0, args, "")
+    }
+
+    def intText(v: Value): String = match castToInteger(v) {
+        case Value.Integer(i) => "${i}"
+        case _                => "0"
+    }
+
+    ///
+    /// Fixed-point text with `places` decimals, rounded half away from zero.
+    ///
+    def fixedText(v: Value, places: Int32): String = match toNumeric(v) {
+        case Value.Null => fixedText(Value.Integer(0i64), places)
+        case num =>
+            let r = match num { case Value.Integer(i) => Int64.toFloat64(i) case Value.Real(x) => x case _ => 0.0f64 };
+            let scale = Float64.pow(base = 10.0f64, Int32.toFloat64(places));
+            let scaled = Float64.clampToInt64(min = Int64.minValue(), max = Int64.maxValue(), nanValue = 0i64, Float64.floor(Float64.abs(r) * scale + 0.5f64));
+            let unit = Float64.clampToInt64(min = 1i64, max = Int64.maxValue(), nanValue = 1i64, scale);
+            let whole = scaled / unit;
+            let frac = scaled - whole * unit;
+            let sign = if (r < 0.0f64 and scaled != 0i64) "-" else "";
+            if (places == 0) "${sign}${whole}" else "${sign}${whole}.${String.padLeft(places, '0', "${frac}")}"
+    }
+
+    def hexText(v: Value, upper: Bool): String = match castToInteger(v) {
+        case Value.Integer(i) =>
+            let digits = if (upper) "0123456789ABCDEF" else "0123456789abcdef";
+            def go(x, acc) = if (x == 0i64) acc else go(Int64.logicalRightShift(dist = 4, x), Char.toString(String.charAt(Int64.clampToInt32(min = 0, max = 15, Int64.bitwiseAnd(x, 15i64)), digits)) + acc);
+            if (i == 0i64) "0" else go(i, "")
+        case _ => "0"
     }
 
     def mapText(f: String -> String, v: Value): Value = match toText(v) {

@@ -97,6 +97,11 @@ def populate_joins(con):
                     [(10, 1, 1.5), (11, 1, 2.5), (12, 2, None), (13, 99, 4.0)])
     con.execute("CREATE INDEX b_a_id ON b(a_id)")
     con.execute("CREATE INDEX b_v_nocase ON b(v COLLATE NOCASE)")
+    con.execute("CREATE TABLE c(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, tag TEXT)")
+    con.executemany("INSERT INTO c VALUES (?, ?, ?)",
+                    [(1, "AC/DC", "x"), (2, "ac/dc", "y"), (3, "Accept", "z "), (4, "zed", "Z"), (5, None, None)])
+    con.execute("CREATE INDEX c_name ON c(name)")
+    con.execute("CREATE INDEX c_tag_rtrim ON c(tag COLLATE RTRIM)")
     con.execute("CREATE VIEW ab AS SELECT a.name, b.v FROM a JOIN b ON b.a_id = a.id")
     con.execute("CREATE VIEW ab2(n, val) AS SELECT * FROM ab WHERE v > 2")
 

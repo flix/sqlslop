@@ -9,6 +9,7 @@ pub mod SqlSlop.Exec {
     use SqlSlop.Emit
     use SqlSlop.Emit.Emit
     use SqlSlop.Eval
+    use SqlSlop.Eval.Collation
     use SqlSlop.Fail
     use SqlSlop.Fail.Fail
     use SqlSlop.Pager.Pager
@@ -246,7 +247,7 @@ pub mod SqlSlop.Exec {
             execute(child, env)
         } with handler Emit {
             def emit(row, k) = {
-                let key = List.toVector(List.map(e -> Eval.normalizeKey(eval(e, row, env)), keys));
+                let key = List.toVector(List.map(e -> Eval.normalizeKeyWith(collationFor(e), eval(e, row, env)), keys));
                 let (rep, accs) = match MutMap.get(key, groups) {
                     case Some(g) => g
                     case None    => (row, List.map(initial, specs) |> List.toVector)
@@ -271,19 +272,28 @@ pub mod SqlSlop.Exec {
     /// Sorts by precomputed key values: evaluating keys (which may run
     /// subqueries) happens while buffering, so the comparator stays pure.
     ///
-    def execSort(child: Plan, keys: List[(BExpr, Bool)], env: Row): Unit \ {Emit[Row], Pager, Fail} = region rc {
+    def execSort(child: Plan, keys: List[(BExpr, Bool, Bool)], env: Row): Unit \ {Emit[Row], Pager, Fail} = region rc {
         let buf = MutList.empty(rc);
         run {
             execute(child, env)
         } with handler Emit {
             def emit(row, k) = {
-                MutList.push((List.map(key -> eval(fst(key), row, env), keys), row), buf);
+                MutList.push((List.map(key -> { let (e, _, _) = key; eval(e, row, env) }, keys), row), buf);
                 k()
             }
         };
-        let flags = List.map(snd, keys);
+        let flags = List.map(key -> { let (e, asc, nullsFirst) = key; (asc, nullsFirst, collationFor(e)) }, keys);
         MutList.sortWith((a, b) -> compareKeys(flags, fst(a), fst(b)), buf);
         MutList.forEach(pair -> Emit.emit(snd(pair)), buf)
+    }
+
+    ///
+    /// The collation an expression sorts or groups under: an explicit or
+    /// column collation, else BINARY.
+    ///
+    def collationFor(e: BExpr): Collation = match Plan.collationOf(e) {
+        case Some((co, _)) => co
+        case None          => Collation.Binary
     }
 
     def execProject(child: Plan, exprs: List[BExpr], env: Row): Unit \ {Emit[Row], Pager, Fail} =
@@ -382,7 +392,8 @@ pub mod SqlSlop.Exec {
                 let bound = b -> Option.map(p -> (List.append(eqValues, keyed(n, fst(p)) :: Nil), snd(p)), b);
                 let lower = match bound(lo) { case Some(x) => Some(x) case None => if (n == 0) None else Some((eqValues, true)) };
                 let upper = match bound(hi) { case Some(x) => Some(x) case None => if (n == 0) None else Some((eqValues, true)) };
-                BTree.forEachIndexEntry(ix#rootPage, lower, upper, compareEntry, entry -> {
+                let colls = Vector.map(c -> Option.flatMap(Eval.collationFromName, c) |> Option.getWithDefault(Collation.Binary), ix#collations);
+                BTree.forEachIndexEntry(ix#rootPage, lower, upper, (entry, key) -> compareEntry(colls, entry, key), entry -> {
                     match Vector.last(entry) {
                         case Some(Value.Integer(rowid)) => match BTree.tableSeek(t#rootPage, rowid) {
                             case Some(payload) => f(toRow(t, rowid, payload))
@@ -439,12 +450,13 @@ pub mod SqlSlop.Exec {
     ///
     /// Compares an index entry with a key prefix, column by column.
     ///
-    def compareEntry(entry: Vector[Value], key: List[Value]): Comparison =
+    def compareEntry(colls: Vector[Collation], entry: Vector[Value], key: List[Value]): Comparison =
         def loop(i, rest) = match rest {
             case Nil => Comparison.EqualTo
             case k :: more =>
                 let v = if (i < Vector.length(entry)) Vector.get(i, entry) else Value.Null;
-                match Eval.compare(v, k) {
+                let co = if (i < Vector.length(colls)) Vector.get(i, colls) else Collation.Binary;
+                match Eval.compareWith(co, v, k) {
                     case Comparison.EqualTo => loop(i + 1, more)
                     case c => c
                 }
@@ -521,8 +533,8 @@ pub mod SqlSlop.Exec {
                             case Acc.Sum(Some(s)) => (Acc.Sum(Some(sumValues(s, Eval.toNumeric(v)))), false)
                             case Acc.Total(s)    => (Acc.Total(s + asFloat(v)), false)
                             case Acc.Avg(s, n)   => (Acc.Avg(s + asFloat(v), n + 1i64), false)
-                            case Acc.Min(cur)    => if (cur == Value.Null or Eval.compare(v, cur) == Comparison.LessThan) (Acc.Min(v), true) else (acc, false)
-                            case Acc.Max(cur)    => if (cur == Value.Null or Eval.compare(v, cur) == Comparison.GreaterThan) (Acc.Max(v), true) else (acc, false)
+                            case Acc.Min(cur)    => if (cur == Value.Null or Eval.compareWith(collationFor(argE), v, cur) == Comparison.LessThan) (Acc.Min(v), true) else (acc, false)
+                            case Acc.Max(cur)    => if (cur == Value.Null or Eval.compareWith(collationFor(argE), v, cur) == Comparison.GreaterThan) (Acc.Max(v), true) else (acc, false)
                             case Acc.Concat(cur) =>
                                 let text = Option.getWithDefault("", Eval.toText(v));
                                 let sep = match spec#separator {
@@ -574,11 +586,19 @@ pub mod SqlSlop.Exec {
 
     // ---- expressions ---------------------------------------------------
 
-    def compareKeys(flags: List[Bool], a: List[Value], b: List[Value]): Comparison = match (flags, a, b) {
-        case (asc :: rest, x :: xs, y :: ys) =>
-            let c = Eval.compare(x, y);
-            let c1 = if (asc) c else Eval.flip(c);
-            if (c1 == Comparison.EqualTo) compareKeys(rest, xs, ys) else c1
+    ///
+    /// Orders by each key in turn: NULLs go where the NULLS FIRST flag says,
+    /// other values compare under the key's collation, reversed for DESC.
+    ///
+    def compareKeys(flags: List[(Bool, Bool, Collation)], a: List[Value], b: List[Value]): Comparison = match (flags, a, b) {
+        case ((asc, nullsFirst, co) :: rest, x :: xs, y :: ys) =>
+            let c = match (x, y) {
+                case (Value.Null, Value.Null) => Comparison.EqualTo
+                case (Value.Null, _) => if (nullsFirst) Comparison.LessThan else Comparison.GreaterThan
+                case (_, Value.Null) => if (nullsFirst) Comparison.GreaterThan else Comparison.LessThan
+                case _ => { let c0 = Eval.compareWith(co, x, y); if (asc) c0 else Eval.flip(c0) }
+            };
+            if (c == Comparison.EqualTo) compareKeys(rest, xs, ys) else c
         case _ => Comparison.EqualTo
     }
 
@@ -607,6 +627,11 @@ pub mod SqlSlop.Exec {
         case BExpr.InSub(neg, a, sub, aff, _) => inValues(neg, exprAffinity(a), a, row, env, Some(aff), firstColumn(subRows(sub, row, env)))
         case BExpr.ExistsSub(neg, sub, _)  => Eval.ofBool(not List.isEmpty(subRows(sub, row, env)) != neg)
         case BExpr.ScalarSub(sub, _)       => firstValue(subRows(sub, row, env))
+        case BExpr.Collate(a, _, _)        => eval(a, row, env)
+        case BExpr.Glob(neg, a, p)         => match (Eval.toText(eval(a, row, env)), Eval.toText(eval(p, row, env))) {
+            case (Some(subject), Some(pattern)) => Eval.ofBool(Eval.glob(pattern, subject) != neg)
+            case _ => Value.Null
+        }
     }
 
     ///
@@ -671,7 +696,7 @@ pub mod SqlSlop.Exec {
                 case c :: more =>
                     let y = eval(c, row, env);
                     if (y == Value.Null) loop(more, true)
-                    else if (Eval.compare(coerce(a, c, x), coerce(c, a, y)) == Comparison.EqualTo) Eval.ofBool(not neg)
+                    else if (Eval.compareWith(Plan.comparisonCollation(a, c), coerce(a, c, x), coerce(c, a, y)) == Comparison.EqualTo) Eval.ofBool(not neg)
                     else loop(more, sawNull)
             };
             loop(xs, false)
@@ -712,11 +737,12 @@ pub mod SqlSlop.Exec {
         if (x == Value.Null) Value.Null
         else {
             let xc = coerceValue(lhsAff, rhsAff, x);
+            let co = collationFor(a);
             def loop(rest, sawNull) = match rest {
                 case Nil => if (sawNull) Value.Null else Eval.ofBool(neg)
                 case y :: more =>
                     if (y == Value.Null) loop(more, true)
-                    else if (Eval.compare(xc, coerceValue(rhsAff, lhsAff, y)) == Comparison.EqualTo) Eval.ofBool(not neg)
+                    else if (Eval.compareWith(co, xc, coerceValue(rhsAff, lhsAff, y)) == Comparison.EqualTo) Eval.ofBool(not neg)
                     else loop(more, sawNull)
             };
             loop(values, false)
@@ -730,7 +756,7 @@ pub mod SqlSlop.Exec {
     def compareOp(op: BinOp, a: BExpr, b: BExpr, x: Value, y: Value): Value =
         if (x == Value.Null or y == Value.Null) Value.Null
         else {
-            let c = Eval.compare(coerce(a, b, x), coerce(b, a, y));
+            let c = Eval.compareWith(Plan.comparisonCollation(a, b), coerce(a, b, x), coerce(b, a, y));
             Eval.ofBool(match op {
                 case BinOp.Eq => c == Comparison.EqualTo
                 case BinOp.Ne => c != Comparison.EqualTo
@@ -763,10 +789,11 @@ pub mod SqlSlop.Exec {
     }
 
     def affinityOf(e: BExpr): Option[Affinity] = match e {
-        case BExpr.Col(_, aff)  => Some(aff)
-        case BExpr.Env(_, aff)  => Some(aff)
-        case BExpr.Cast(_, aff) => Some(aff)
-        case _                  => None
+        case BExpr.Col(_, aff)      => Some(aff)
+        case BExpr.Env(_, aff)      => Some(aff)
+        case BExpr.Cast(_, aff)     => Some(aff)
+        case BExpr.Collate(a, _, _) => affinityOf(a)
+        case _                      => None
     }
 
 }

@@ -275,10 +275,16 @@ pub mod SqlSlop.Sql.Parser {
             }
         }
 
-    def orderingTerm(): (Expr, Bool) \ {Cursor, Fail} =
+    def orderingTerm(): (Expr, Bool, Option[Bool]) \ {Cursor, Fail} =
         let e = expr();
         let asc = if (accept("DESC")) false else { let _ = accept("ASC"); true };
-        (e, asc)
+        let nulls =
+            if (accept("NULLS")) {
+                if (accept("FIRST")) Some(true)
+                else if (accept("LAST")) Some(false)
+                else failHere("expected FIRST or LAST after NULLS")
+            } else None;
+        (e, asc, nulls)
 
     def commaList(item: Unit -> a \ ef): List[a] \ {ef, Cursor} =
         def loop(acc) = {
@@ -314,7 +320,10 @@ pub mod SqlSlop.Sql.Parser {
             if (acceptSym("=") or acceptSym("==")) loop(Expr.Binary(BinOp.Eq, l, comparison()))
             else if (acceptSym("!=") or acceptSym("<>")) loop(Expr.Binary(BinOp.Ne, l, comparison()))
             else if (accept("IS")) {
-                let op = if (accept("NOT")) BinOp.IsNot else BinOp.Is;
+                let op =
+                    if (accept("NOT")) { if (accept("DISTINCT")) { expect("FROM"); BinOp.Is } else BinOp.IsNot }
+                    else if (accept("DISTINCT")) { expect("FROM"); BinOp.IsNot }
+                    else BinOp.Is;
                 loop(Expr.Binary(op, l, comparison()))
             }
             else if (accept("ISNULL")) loop(Expr.Binary(BinOp.Is, l, Expr.Lit(Value.Null)))
@@ -349,7 +358,7 @@ pub mod SqlSlop.Sql.Parser {
                     let hi = comparison();
                     loop(Expr.Between(neg, l, lo, hi))
                 }
-                else if (peekIs("GLOB")) failHere("GLOB is not supported")
+                else if (accept("GLOB")) loop(Expr.Glob(neg, l, comparison()))
                 else if (neg) failHere("expected IN, LIKE or BETWEEN after NOT")
                 else l
             }
@@ -384,7 +393,14 @@ pub mod SqlSlop.Sql.Parser {
         loop(concat())
 
     def concat(): Expr \ {Cursor, Fail} =
-        def loop(l) = if (acceptSym("||")) loop(Expr.Binary(BinOp.Concat, l, unary())) else l;
+        def loop(l) = if (acceptSym("||")) loop(Expr.Binary(BinOp.Concat, l, collated())) else l;
+        loop(collated())
+
+    ///
+    /// A unary expression with any number of trailing COLLATE clauses.
+    ///
+    def collated(): Expr \ {Cursor, Fail} =
+        def loop(e) = if (accept("COLLATE")) loop(Expr.Collate(e, anyName())) else e;
         loop(unary())
 
     def unary(): Expr \ {Cursor, Fail} =

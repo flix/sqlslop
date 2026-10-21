@@ -9,6 +9,8 @@
 ///
 pub mod SqlSlop.Plan {
 
+    use SqlSlop.Eval
+    use SqlSlop.Eval.Collation
     use SqlSlop.Fail
     use SqlSlop.Fail.Fail
     use SqlSlop.Schema
@@ -49,8 +51,8 @@ pub mod SqlSlop.Plan {
         case Compound(Plan, CompoundOp, Plan)
         // input, input width, group keys, aggregates; output = representative row ++ aggregate values
         case Aggregate(Plan, Int32, List[BExpr], List[AggSpec])
-        // keys with ascending flags
-        case Sort(Plan, List[(BExpr, Bool)])
+        // keys with ascending flag and NULLS FIRST flag
+        case Sort(Plan, List[(BExpr, Bool, Bool)])
         case Project(Plan, List[BExpr])
         case Distinct(Plan)
         // limit, offset
@@ -115,6 +117,10 @@ pub mod SqlSlop.Plan {
         case ExistsSub(Bool, Plan, Int32)
         // `(SELECT …)`: plan, highest slot of this query it reads
         case ScalarSub(Plan, Int32)
+        // expression under a collating sequence; the flag marks an explicit COLLATE clause
+        case Collate(BExpr, Collation, Bool)
+        // negated, subject, pattern
+        case Glob(Bool, BExpr, BExpr)
     }
 
     ///
@@ -134,6 +140,8 @@ pub mod SqlSlop.Plan {
     ///
     type alias TableScope = {
         tableName = String, asName = Option[String], columns = Vector[(String, Affinity)],
+        // the collating sequence of each column (BINARY unless declared on a base table column)
+        collations = Vector[Collation],
         offset = Int32, width = Int32, rowidSlot = Option[Int32], indexes = List[Index],
         relation = Relation, hidden = List[String]
     }
@@ -244,17 +252,22 @@ pub mod SqlSlop.Plan {
         }, first#plan, s#compounds);
         // ORDER BY may name result columns (by alias, name or number) but nothing else
         let resultScope = {
-            tables = ({ tableName = "", asName = None, columns = Vector.zip(first#columns, first#affinities), offset = 0, width = n,
-                        rowidSlot = None, indexes = Nil, relation = Relation.Derived(combined, n), hidden = Nil }) :: Nil,
+            tables = ({ tableName = "", asName = None, columns = Vector.zip(first#columns, first#affinities), collations = Vector.init(_ -> Collation.Binary, n),
+                        offset = 0, width = n, rowidSlot = None, indexes = Nil, relation = Relation.Derived(combined, n), hidden = Nil }) :: Nil,
             width = n, outers = outers, envWidth = envWidth, ctes = ctes };
         let projection = Vector.toList(Vector.mapWithIndex((i, aff) -> BExpr.Col(i, aff), first#affinities));
         let aliases = Vector.toList(Vector.mapWithIndex((i, name) -> (String.toLowerCase(name), BExpr.Col(i, Vector.get(i, first#affinities))), first#columns));
-        let orderBy = List.map(o -> match resolveAlias(fst(o), aliases, projection) {
-            case Some(b) => (b, snd(o))
-            case None => match fst(o) {
-                case Expr.Column(None, _) => (bindExpr(fst(o), resultScope, None, entries), snd(o))
-                case _ => Fail.fail(SqlError.Runtime("ORDER BY term does not match any column in the result set"))
-            }
+        let orderBy = List.map(o -> {
+            let (oe, asc, nulls) = o;
+            let key = match resolveAlias(oe, aliases, projection) {
+                case Some(b) => b
+                case None => match oe {
+                    case Expr.Column(None, _) => bindExpr(oe, resultScope, None, entries)
+                    case Expr.Collate(Expr.Column(None, _), _) => bindExpr(oe, resultScope, None, entries)
+                    case _ => Fail.fail(SqlError.Runtime("ORDER BY term does not match any column in the result set"))
+                }
+            };
+            (key, asc, Option.getWithDefault(asc, nulls))
         }, s#orderBy);
         let noScope = { tables = Nil, width = 0, outers = outers, envWidth = envWidth, ctes = ctes };
         let limit = Option.map(e -> bindExpr(e, noScope, None, entries), s#limit);
@@ -287,7 +300,7 @@ pub mod SqlSlop.Plan {
                     let shared =
                         if (j#natural) Vector.toList(Vector.map(fst, sc0#columns)) |> List.filter(n -> not Option.isEmpty(findLeftmost(n, soFar)))
                         else j#usingCols;
-                    let sc = { tableName = sc0#tableName, asName = sc0#asName, columns = sc0#columns, offset = sc0#offset, width = sc0#width,
+                    let sc = { tableName = sc0#tableName, asName = sc0#asName, columns = sc0#columns, collations = sc0#collations, offset = sc0#offset, width = sc0#width,
                                rowidSlot = sc0#rowidSlot, indexes = sc0#indexes, relation = sc0#relation, hidden = List.map(String.toLowerCase, shared) };
                     let next = scopeOf(List.append(soFar#tables, sc :: Nil), soFar#width + sc#width);
                     (List.append(scopes, (j, sc, shared) :: Nil), next)
@@ -352,7 +365,7 @@ pub mod SqlSlop.Plan {
         // aggregation?
         let aggMode = not List.isEmpty(s#groupBy) or not Option.isEmpty(s#having)
             or List.exists(c -> match c { case ResultColumn.Col(e, _, _) => Ast.containsAggregate(e) case _ => false }, s#columns)
-            or List.exists(o -> Ast.containsAggregate(fst(o)), s#orderBy);
+            or List.exists(o -> { let (oe, _, _) = o; Ast.containsAggregate(oe) }, s#orderBy);
         let aggs = if (aggMode) Some(MutList.empty(rc)) else None;
         let (projection, names) = bindResultColumns(s#columns, scope, aggs, entries);
         let aliases = List.zip(s#columns, projection) |> List.filterMap(p -> match fst(p) {
@@ -367,7 +380,10 @@ pub mod SqlSlop.Plan {
                 let aggPlan = Plan.Aggregate(filtered1, scope#width, keys, specs);
                 match having { case Some(h) => Plan.Filter(aggPlan, h) case None => aggPlan }
             } else filtered1;
-        let orderBy = List.map(o -> (bindOrderKey(fst(o), scope, aggs, aliases, projection, entries), snd(o)), s#orderBy);
+        let orderBy = List.map(o -> {
+            let (oe, asc, nulls) = o;
+            (bindOrderKey(oe, scope, aggs, aliases, projection, entries), asc, Option.getWithDefault(asc, nulls))
+        }, s#orderBy);
         // aggregates first seen in ORDER BY must be included in the aggregate step: rebuild specs
         let aggregated1 = match (aggregated, aggs) {
             case (Plan.Aggregate(child, w, keys, _), Some(l)) => Plan.Aggregate(child, w, keys, List.map(snd, MutList.toList(l)))
@@ -388,10 +404,11 @@ pub mod SqlSlop.Plan {
     /// The affinity an expression carries into comparisons and derived tables.
     ///
     pub def exprAffinity(e: BExpr): Affinity = match e {
-        case BExpr.Col(_, aff)  => aff
-        case BExpr.Env(_, aff)  => aff
-        case BExpr.Cast(_, aff) => aff
-        case _                  => Affinity.BlobAffinity
+        case BExpr.Col(_, aff)      => aff
+        case BExpr.Env(_, aff)      => aff
+        case BExpr.Cast(_, aff)     => aff
+        case BExpr.Collate(a, _, _) => exprAffinity(a)
+        case _                      => Affinity.BlobAffinity
     }
 
     ///
@@ -402,8 +419,8 @@ pub mod SqlSlop.Plan {
         case TableSource.Derived(q) => derivedScope("", t#asName, planIn(q, entries, Nil, 0, ctes), Nil, offset)
         case TableSource.Named(name) => match List.find(c -> String.toLowerCase(c#name) == String.toLowerCase(name), ctes) {
             case Some(c) =>
-                { tableName = c#name, asName = t#asName, columns = c#columns, offset = offset, width = Vector.length(c#columns),
-                  rowidSlot = None, indexes = Nil, relation = c#relation, hidden = Nil }
+                { tableName = c#name, asName = t#asName, columns = c#columns, collations = Vector.init(_ -> Collation.Binary, Vector.length(c#columns)),
+                  offset = offset, width = Vector.length(c#columns), rowidSlot = None, indexes = Nil, relation = c#relation, hidden = Nil }
             case None => match Schema.findTable(name, entries) {
             case None => Fail.fail(SqlError.Runtime("no such table: ${name}"))
             case Some(e) =>
@@ -413,7 +430,14 @@ pub mod SqlSlop.Plan {
                 } else {
                     let table = Schema.tableInfo(e);
                     let n = Vector.length(table#columns);
-                    { tableName = table#name, asName = t#asName, columns = Vector.map(c -> (c#name, c#affinity), table#columns),
+                    let collations = Vector.map(c -> match c#collation {
+                        case None => Collation.Binary
+                        case Some(nm) => match Eval.collationFromName(nm) {
+                            case Some(co) => co
+                            case None => Fail.fail(SqlError.Runtime("no such collation sequence: ${nm}"))
+                        }
+                    }, table#columns);
+                    { tableName = table#name, asName = t#asName, columns = Vector.map(c -> (c#name, c#affinity), table#columns), collations = collations,
                       offset = offset, width = n + 1, rowidSlot = Some(offset + Option.getWithDefault(n, table#rowidAlias)),
                       indexes = Schema.usableIndexes(table#name, entries), relation = Relation.Base(table), hidden = Nil }
                 }
@@ -427,16 +451,21 @@ pub mod SqlSlop.Plan {
             if (List.isEmpty(renames)) q#columns
             else if (List.length(renames) == n) List.toVector(renames)
             else Fail.fail(SqlError.Runtime("expected ${n} columns for ${name} but got ${List.length(renames)}"));
-        { tableName = name, asName = asName, columns = Vector.zip(names, q#affinities), offset = offset, width = n,
-          rowidSlot = None, indexes = Nil, relation = Relation.Derived(q#plan, n), hidden = Nil }
+        { tableName = name, asName = asName, columns = Vector.zip(names, q#affinities), collations = Vector.init(_ -> Collation.Binary, n),
+          offset = offset, width = n, rowidSlot = None, indexes = Nil, relation = Relation.Derived(q#plan, n), hidden = Nil }
 
     ///
     /// The slot and affinity of column `name` in one scope (hidden columns included).
     ///
-    def columnSlot(name: String, sc: TableScope): Option[(Int32, Affinity)] =
+    def columnSlot(name: String, sc: TableScope): Option[(Int32, Affinity)] = Option.map(t -> { let (sl, af, _) = t; (sl, af) }, columnSlotC(name, sc))
+
+    ///
+    /// The slot, affinity and collation of column `name` in one scope.
+    ///
+    def columnSlotC(name: String, sc: TableScope): Option[(Int32, Affinity, Collation)] =
         let lower = String.toLowerCase(name);
         Vector.findIndexOf(c -> String.toLowerCase(fst(c)) == lower, sc#columns)
-            |> Option.map(i -> (sc#offset + i, snd(Vector.get(i, sc#columns))))
+            |> Option.map(i -> (sc#offset + i, snd(Vector.get(i, sc#columns)), if (i < Vector.length(sc#collations)) Vector.get(i, sc#collations) else Collation.Binary))
 
     ///
     /// The leftmost visible (not hidden) column called `name` across the scope.
@@ -473,22 +502,25 @@ pub mod SqlSlop.Plan {
         if (List.exists(Option.isEmpty, slots)) None
         else {
             let outer = e -> maxSlot(e) < sc#offset;
-            def equalityOn(slot) = List.findMap(c -> match c {
-                case BExpr.Binary(BinOp.Eq, BExpr.Col(s, _), e) if s == slot and outer(e) => Some(e)
-                case BExpr.Binary(BinOp.Eq, e, BExpr.Col(s, _)) if s == slot and outer(e) => Some(e)
+            let ixColl = Vector.map(c -> Option.flatMap(Eval.collationFromName, c) |> Option.getWithDefault(Collation.Binary), ix#collations);
+            let collAt = i -> if (i < Vector.length(ixColl)) Vector.get(i, ixColl) else Collation.Binary;
+            // `slot = e` or `e = slot` where the comparison's collation is the index column's
+            def equalityOn(slot, co) = List.findMap(c -> match c {
+                case BExpr.Binary(BinOp.Eq, l, e) if colSlotOf(l) == Some(slot) and outer(e) and comparisonCollation(l, e) == co => Some(e)
+                case BExpr.Binary(BinOp.Eq, e, r) if colSlotOf(r) == Some(slot) and outer(e) and comparisonCollation(e, r) == co => Some(e)
                 case _ => None
             }, conjs);
-            def prefix(rest, acc) = match rest {
-                case Some(slot) :: more => match equalityOn(slot) {
-                    case Some(e) => prefix(more, e :: acc)
-                    case None    => (List.reverse(acc), Some(slot))
+            def prefix(rest, i, acc) = match rest {
+                case Some(slot) :: more => match equalityOn(slot, collAt(i)) {
+                    case Some(e) => prefix(more, i + 1, e :: acc)
+                    case None    => (List.reverse(acc), Some((slot, collAt(i))))
                 }
                 case _ => (List.reverse(acc), None)
             };
-            let (eqs, next) = prefix(slots, Nil);
+            let (eqs, next) = prefix(slots, 0, Nil);
             let (lower, upper) = match next {
                 case None => (None, None)
-                case Some(slot) => rangeOn(slot, conjs, outer)
+                case Some((slot, co)) => rangeOn(slot, co, conjs, outer)
             };
             let hasRange = not Option.isEmpty(lower) or not Option.isEmpty(upper);
             if (List.isEmpty(eqs) and not hasRange) None
@@ -498,19 +530,20 @@ pub mod SqlSlop.Plan {
     ///
     /// Lower and upper bounds on `slot` from `<`, `<=`, `>`, `>=` and BETWEEN conjuncts.
     ///
-    def rangeOn(slot: Int32, conjs: List[BExpr], outer: BExpr -> Bool): (Option[(BExpr, Bool)], Option[(BExpr, Bool)]) =
+    def rangeOn(slot: Int32, co: Collation, conjs: List[BExpr], outer: BExpr -> Bool): (Option[(BExpr, Bool)], Option[(BExpr, Bool)]) =
+        let isCol = l -> colSlotOf(l) == Some(slot);
         List.foldLeft((acc, c) -> {
             let (lo, hi) = acc;
             match c {
-                case BExpr.Binary(BinOp.Gt, BExpr.Col(s, _), e) if s == slot and outer(e) => (Some((e, false)), hi)
-                case BExpr.Binary(BinOp.Ge, BExpr.Col(s, _), e) if s == slot and outer(e) => (Some((e, true)), hi)
-                case BExpr.Binary(BinOp.Lt, BExpr.Col(s, _), e) if s == slot and outer(e) => (lo, Some((e, false)))
-                case BExpr.Binary(BinOp.Le, BExpr.Col(s, _), e) if s == slot and outer(e) => (lo, Some((e, true)))
-                case BExpr.Binary(BinOp.Lt, e, BExpr.Col(s, _)) if s == slot and outer(e) => (Some((e, false)), hi)
-                case BExpr.Binary(BinOp.Le, e, BExpr.Col(s, _)) if s == slot and outer(e) => (Some((e, true)), hi)
-                case BExpr.Binary(BinOp.Gt, e, BExpr.Col(s, _)) if s == slot and outer(e) => (lo, Some((e, false)))
-                case BExpr.Binary(BinOp.Ge, e, BExpr.Col(s, _)) if s == slot and outer(e) => (lo, Some((e, true)))
-                case BExpr.Between(false, BExpr.Col(s, _), l, h) if s == slot and outer(l) and outer(h) => (Some((l, true)), Some((h, true)))
+                case BExpr.Binary(BinOp.Gt, l, e) if isCol(l) and outer(e) and comparisonCollation(l, e) == co => (Some((e, false)), hi)
+                case BExpr.Binary(BinOp.Ge, l, e) if isCol(l) and outer(e) and comparisonCollation(l, e) == co => (Some((e, true)), hi)
+                case BExpr.Binary(BinOp.Lt, l, e) if isCol(l) and outer(e) and comparisonCollation(l, e) == co => (lo, Some((e, false)))
+                case BExpr.Binary(BinOp.Le, l, e) if isCol(l) and outer(e) and comparisonCollation(l, e) == co => (lo, Some((e, true)))
+                case BExpr.Binary(BinOp.Lt, e, r) if isCol(r) and outer(e) and comparisonCollation(e, r) == co => (Some((e, false)), hi)
+                case BExpr.Binary(BinOp.Le, e, r) if isCol(r) and outer(e) and comparisonCollation(e, r) == co => (Some((e, true)), hi)
+                case BExpr.Binary(BinOp.Gt, e, r) if isCol(r) and outer(e) and comparisonCollation(e, r) == co => (lo, Some((e, false)))
+                case BExpr.Binary(BinOp.Ge, e, r) if isCol(r) and outer(e) and comparisonCollation(e, r) == co => (lo, Some((e, true)))
+                case BExpr.Between(false, l, lb, hb) if isCol(l) and outer(lb) and outer(hb) and comparisonCollation(l, lb) == co => (Some((lb, true)), Some((hb, true)))
                 case _ => acc
             }
         }, (None, None), conjs)
@@ -608,6 +641,8 @@ pub mod SqlSlop.Plan {
         case BExpr.InSub(_, a, _, _, r) => Int32.max(maxSlot(a), r)
         case BExpr.ExistsSub(_, _, r) => r
         case BExpr.ScalarSub(_, r)    => r
+        case BExpr.Collate(a, _, _)   => maxSlot(a)
+        case BExpr.Glob(_, a, p)      => Int32.max(maxSlot(a), maxSlot(p))
     }
 
     ///
@@ -639,6 +674,8 @@ pub mod SqlSlop.Plan {
         case BExpr.InSub(n, a, sub, aff, r) => BExpr.InSub(n, f(a), sub, aff, r)
         case BExpr.ExistsSub(_, _, _)      => e
         case BExpr.ScalarSub(_, _)         => e
+        case BExpr.Collate(a, co, x)       => BExpr.Collate(f(a), co, x)
+        case BExpr.Glob(n, a, pat)         => BExpr.Glob(n, f(a), f(pat))
     }
 
     ///
@@ -712,7 +749,7 @@ pub mod SqlSlop.Plan {
             case Plan.Aggregate(c, w, keys, specs) =>
                 Plan.Aggregate(mapExprs(c, f), w, List.map(f, keys),
                     List.map(sp -> { name = sp#name, arg = Option.map(f, sp#arg), distinct = sp#distinct, separator = Option.map(f, sp#separator) }, specs))
-            case Plan.Sort(c, keys) => Plan.Sort(mapExprs(c, f), List.map(k -> (f(fst(k)), snd(k)), keys))
+            case Plan.Sort(c, keys) => Plan.Sort(mapExprs(c, f), List.map(k -> { let (e, asc, nf) = k; (f(e), asc, nf) }, keys))
             case Plan.Project(c, es) => Plan.Project(mapExprs(c, f), List.map(f, es))
             case Plan.Distinct(c) => Plan.Distinct(mapExprs(c, f))
             case Plan.Limit(c, l, o) => Plan.Limit(mapExprs(c, f), Option.map(f, l), Option.map(f, o))
@@ -746,6 +783,8 @@ pub mod SqlSlop.Plan {
             case BExpr.InSub(_, a, sub, _, _) => { go(a); let m = envRefMax(sub, lo, hi); if (m > Ref.get(best)) Ref.put(m, best) else () }
             case BExpr.ExistsSub(_, sub, _) => { let m = envRefMax(sub, lo, hi); if (m > Ref.get(best)) Ref.put(m, best) else () }
             case BExpr.ScalarSub(sub, _) => { let m = envRefMax(sub, lo, hi); if (m > Ref.get(best)) Ref.put(m, best) else () }
+            case BExpr.Collate(a, _, _) => go(a)
+            case BExpr.Glob(_, a, pat) => { go(a); go(pat) }
         }
 
     ///
@@ -781,8 +820,8 @@ pub mod SqlSlop.Plan {
             case ResultColumn.Col(e, None, text) =>
                 let name = match e {
                     case Expr.Column(q, n) => match lookupColumn(q, n, scope) {
-                        case Ok((_, _, declared, _)) => declared
-                        case Err(_)                  => text
+                        case Ok((_, _, declared, _, _)) => declared
+                        case Err(_)                     => text
                     }
                     case _ => text
                 };
@@ -843,6 +882,11 @@ pub mod SqlSlop.Plan {
                 List.map(w -> (bindWithAliases(fst(w), scope, aggs, aliases, aliasFirst, entries), bindWithAliases(snd(w), scope, aggs, aliases, aliasFirst, entries)), whens),
                 Option.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst, entries), els))
         case Expr.Cast(a, t)          => BExpr.Cast(bindWithAliases(a, scope, aggs, aliases, aliasFirst, entries), Schema.affinityOf(Some(t)))
+        case Expr.Collate(a, name)    => match Eval.collationFromName(name) {
+            case Some(co) => BExpr.Collate(bindWithAliases(a, scope, aggs, aliases, aliasFirst, entries), co, true)
+            case None     => Fail.fail(SqlError.Runtime("no such collation sequence: ${name}"))
+        }
+        case Expr.Glob(n, a, pat)     => BExpr.Glob(n, bindWithAliases(a, scope, aggs, aliases, aliasFirst, entries), bindWithAliases(pat, scope, aggs, aliases, aliasFirst, entries))
         case _                        => bindExpr(e, scope, aggs, entries)
     }
 
@@ -853,9 +897,10 @@ pub mod SqlSlop.Plan {
     pub def bindExpr(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ {r, Fail} = match e {
         case Expr.Lit(v)              => BExpr.Lit(v)
         case Expr.Column(q, name)     => match lookupColumn(q, name, scope) {
-            case Ok((slot, aff, _, false)) => BExpr.Col(slot, aff)
-            case Ok((slot, aff, _, true))  => BExpr.Env(slot, aff)
-            case Err(msg)                  => Fail.fail(SqlError.Runtime(msg))
+            case Ok((slot, aff, _, isEnv, co)) =>
+                let col = if (isEnv) BExpr.Env(slot, aff) else BExpr.Col(slot, aff);
+                if (co == Collation.Binary) col else BExpr.Collate(col, co, false)
+            case Err(msg) => Fail.fail(SqlError.Runtime(msg))
         }
         case Expr.Star(_)             => Fail.fail(SqlError.Runtime("* is only allowed as a result column or in count(*)"))
         case Expr.Unary(op, a)        => BExpr.Unary(op, bindExpr(a, scope, aggs, entries))
@@ -904,6 +949,40 @@ pub mod SqlSlop.Plan {
             let sub = subquery(q, scope, entries);
             if (Vector.length(sub#columns) != 1) Fail.fail(SqlError.Runtime("sub-select returns ${Vector.length(sub#columns)} columns - expected 1"))
             else BExpr.ScalarSub(sub#plan, envRefMax(sub#plan, scope#envWidth, scope#envWidth + scope#width))
+        case Expr.Collate(a, name) => match Eval.collationFromName(name) {
+            case Some(co) => BExpr.Collate(bindExpr(a, scope, aggs, entries), co, true)
+            case None     => Fail.fail(SqlError.Runtime("no such collation sequence: ${name}"))
+        }
+        case Expr.Glob(neg, a, pat) => BExpr.Glob(neg, bindExpr(a, scope, aggs, entries), bindExpr(pat, scope, aggs, entries))
+    }
+
+    ///
+    /// The collating sequence an expression carries, and whether it was explicit.
+    ///
+    pub def collationOf(e: BExpr): Option[(Collation, Bool)] = match e {
+        case BExpr.Collate(_, co, explicit) => Some((co, explicit))
+        case _ => None
+    }
+
+    ///
+    /// The collation of a comparison between `a` and `b`: an explicit COLLATE
+    /// on either side (left first), else a column's collation (left first), else BINARY.
+    ///
+    pub def comparisonCollation(a: BExpr, b: BExpr): Collation = match (collationOf(a), collationOf(b)) {
+        case (Some((co, true)), _) => co
+        case (_, Some((co, true))) => co
+        case (Some((co, false)), _) => co
+        case (_, Some((co, false))) => co
+        case _ => Collation.Binary
+    }
+
+    ///
+    /// The column slot underneath an optional implicit/explicit COLLATE wrapper.
+    ///
+    def colSlotOf(e: BExpr): Option[Int32] = match e {
+        case BExpr.Col(slot, _)               => Some(slot)
+        case BExpr.Collate(BExpr.Col(slot, _), _, _) => Some(slot)
+        case _ => None
     }
 
     ///
@@ -933,14 +1012,14 @@ pub mod SqlSlop.Plan {
     /// queries from the innermost out: slot, affinity, declared name, and
     /// whether the slot is in the environment row rather than the current row.
     ///
-    def lookupColumn(q: Option[String], name: String, scope: Scope): Result[String, (Int32, Affinity, String, Bool)] =
+    def lookupColumn(q: Option[String], name: String, scope: Scope): Result[String, (Int32, Affinity, String, Bool, Collation)] =
         let full = match q { case Some(t) => "${t}.${name}" case None => name };
         match lookupIn(q, name, scope#tables) {
-            case Ok(Some((slot, aff, declared))) => Ok((slot, aff, declared, false))
+            case Ok(Some((slot, aff, declared, co))) => Ok((slot, aff, declared, false, co))
             case Err(msg) => Err(msg)
             case Ok(None) =>
                 let found = List.findMap(level -> match lookupIn(q, name, level#tables) {
-                    case Ok(Some((slot, aff, declared))) => Some(Ok((level#base + slot, aff, declared, true)))
+                    case Ok(Some((slot, aff, declared, co))) => Some(Ok((level#base + slot, aff, declared, true, co)))
                     case Err(msg) => Some(Err(msg))
                     case Ok(None) => None
                 }, List.reverse(scope#outers));
@@ -953,21 +1032,21 @@ pub mod SqlSlop.Plan {
     ///
     /// Looks `q.name` up in one level's tables: `Ok(None)` if absent, `Err` if ambiguous.
     ///
-    def lookupIn(q: Option[String], name: String, tables: List[TableScope]): Result[String, Option[(Int32, Affinity, String)]] =
+    def lookupIn(q: Option[String], name: String, tables: List[TableScope]): Result[String, Option[(Int32, Affinity, String, Collation)]] =
         let candidates = match q {
             case None => tables
             case Some(t) => List.filter(sc -> matchesTable(t, sc), tables)
         };
         let full = match q { case Some(t) => "${t}.${name}" case None => name };
-        let hits = List.filterMap(sc -> match columnSlot(name, sc) {
-            case Some((slot, aff)) =>
+        let hits = List.filterMap(sc -> match columnSlotC(name, sc) {
+            case Some((slot, aff, co)) =>
                 // unqualified names skip columns folded away by USING / NATURAL
                 if (Option.isEmpty(q) and List.memberOf(String.toLowerCase(name), sc#hidden)) None
-                else Some((slot, aff, fst(Vector.get(slot - sc#offset, sc#columns))))
+                else Some((slot, aff, fst(Vector.get(slot - sc#offset, sc#columns)), co))
             case None => match sc#rowidSlot {
                 case Some(rowidSlot) if isRowidName(name) =>
                     let declared = if (rowidSlot - sc#offset < Vector.length(sc#columns)) fst(Vector.get(rowidSlot - sc#offset, sc#columns)) else name;
-                    Some((rowidSlot, Affinity.IntegerAffinity, declared))
+                    Some((rowidSlot, Affinity.IntegerAffinity, declared, Collation.Binary))
                 case _ => None
             }
         }, candidates);

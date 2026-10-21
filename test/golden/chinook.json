@@ -4893,5 +4893,613 @@
     "Nash Ensemble"
    ]
   ]
+ },
+ {
+  "sql": "SELECT strftime('%Y', InvoiceDate) AS y, COUNT(*) AS n, SUM(Total) AS revenue FROM Invoice GROUP BY y ORDER BY y",
+  "columns": [
+   "y",
+   "n",
+   "revenue"
+  ],
+  "rows": [
+   [
+    "2009",
+    83,
+    {
+     "real": "449.4600000000003"
+    }
+   ],
+   [
+    "2010",
+    83,
+    {
+     "real": "481.45000000000033"
+    }
+   ],
+   [
+    "2011",
+    83,
+    {
+     "real": "469.5800000000003"
+    }
+   ],
+   [
+    "2012",
+    83,
+    {
+     "real": "477.53000000000026"
+    }
+   ],
+   [
+    "2013",
+    80,
+    {
+     "real": "450.58000000000027"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n FROM Invoice WHERE date(InvoiceDate) >= date('2012-12-31', 'start of month', '-2 months')",
+  "columns": [
+   "n"
+  ],
+  "rows": [
+   [
+    101
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT InvoiceId, date(InvoiceDate, '+30 days') AS due, strftime('%m/%d/%Y', InvoiceDate) AS us, strftime('%j', InvoiceDate) AS doy, strftime('%w', InvoiceDate) AS dow FROM Invoice WHERE InvoiceId <= 3 ORDER BY InvoiceId",
+  "columns": [
+   "InvoiceId",
+   "due",
+   "us",
+   "doy",
+   "dow"
+  ],
+  "rows": [
+   [
+    1,
+    "2009-01-31",
+    "01/01/2009",
+    "001",
+    "4"
+   ],
+   [
+    2,
+    "2009-02-01",
+    "01/02/2009",
+    "002",
+    "5"
+   ],
+   [
+    3,
+    "2009-02-02",
+    "01/03/2009",
+    "003",
+    "6"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT date('2009-01-31', '+1 month') AS a, date('2009-03-31', '-1 month') AS b, datetime('2009-01-01 10:20:30', '+1.5 hours') AS c, date('2009-01-01', 'start of year', '-1 day') AS d, date('2009-02-15', 'start of month', '+1 month', '-1 day') AS e",
+  "columns": [
+   "a",
+   "b",
+   "c",
+   "d",
+   "e"
+  ],
+  "rows": [
+   [
+    "2009-03-03",
+    "2009-03-03",
+    "2009-01-01 11:50:30",
+    "2008-12-31",
+    "2009-02-28"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT julianday('2000-01-01 12:00:00') AS a, julianday('2009-01-01') AS b, unixepoch('2009-01-01 00:00:00') AS c, datetime(1230768000, 'unixepoch') AS d, date(2454833) AS e, strftime('%Y-%m-%d %H:%M:%S', 2454833.5) AS f",
+  "columns": [
+   "a",
+   "b",
+   "c",
+   "d",
+   "e",
+   "f"
+  ],
+  "rows": [
+   [
+    {
+     "real": "2451545.0"
+    },
+    {
+     "real": "2454832.5"
+    },
+    1230768000,
+    "2009-01-01 00:00:00",
+    "2009-01-01",
+    "2009-01-02 00:00:00"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT strftime('%Y|%m|%d|%H|%M|%S|%s|%j|%w|%f|%J|%%', '2012-02-29 13:45:06.789') AS a, date('2012-02-30') AS b, date('not a date') AS c, date(NULL) AS d, time('2012-02-29 13:45:06') AS e, datetime('2012-02-29T13:45') AS f, date('2012-02-29', 'weekday 0') AS g, date('2012-02-29', 'weekday 3') AS h",
+  "columns": [
+   "a",
+   "b",
+   "c",
+   "d",
+   "e",
+   "f",
+   "g",
+   "h"
+  ],
+  "rows": [
+   [
+    "2012|02|29|13|45|06|1330523106|060|3|06.789|2455987.072995243|%",
+    "2012-02-30",
+    null,
+    null,
+    "13:45:06",
+    "2012-02-29 13:45:00",
+    "2012-03-04",
+    "2012-02-29"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT strftime('%s', '1970-01-02') AS a, strftime('%J', '1970-01-01') AS b, julianday('1970-01-01') AS c, unixepoch('1970-01-01 00:00:01.9') AS d, date('2000-02-29', '+1 year') AS e, datetime('2020-01-01', '+90 minutes', '-30 seconds') AS f, date('2009-01-01', '+1 month', '+1 month') AS g",
+  "columns": [
+   "a",
+   "b",
+   "c",
+   "d",
+   "e",
+   "f",
+   "g"
+  ],
+  "rows": [
+   [
+    "86400",
+    "2440587.5",
+    {
+     "real": "2440587.5"
+    },
+    1,
+    "2001-03-01",
+    "2020-01-01 01:29:30",
+    "2009-03-01"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT strftime('%Y-%m', InvoiceDate) AS ym, COUNT(*) AS n FROM Invoice WHERE InvoiceDate BETWEEN '2010-01-01' AND '2010-03-31 23:59:59' GROUP BY ym ORDER BY ym",
+  "columns": [
+   "ym",
+   "n"
+  ],
+  "rows": [
+   [
+    "2010-01",
+    7
+   ],
+   [
+    "2010-02",
+    7
+   ],
+   [
+    "2010-03",
+    7
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT e.LastName, date(e.HireDate, '+10 years') AS tenth, (julianday('2014-01-01') - julianday(e.HireDate)) / 365.25 > 10 AS veteran FROM Employee e ORDER BY e.EmployeeId",
+  "columns": [
+   "LastName",
+   "tenth",
+   "veteran"
+  ],
+  "rows": [
+   [
+    "Adams",
+    "2012-08-14",
+    1
+   ],
+   [
+    "Edwards",
+    "2012-05-01",
+    1
+   ],
+   [
+    "Peacock",
+    "2012-04-01",
+    1
+   ],
+   [
+    "Park",
+    "2013-05-03",
+    1
+   ],
+   [
+    "Johnson",
+    "2013-10-17",
+    1
+   ],
+   [
+    "Mitchell",
+    "2013-10-17",
+    1
+   ],
+   [
+    "King",
+    "2014-01-02",
+    0
+   ],
+   [
+    "Callahan",
+    "2014-03-04",
+    0
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT printf('%05.2f|%d|%5d|%-5d|%x|%X|%s|%10s|%-10s|%%|%i|%.3s', 3.14159, 42, 42, 42, 255, 255, 'ab', 'ab', 'ab', 7, 'abcdef') AS p, format('%d-%d', 1, 2) AS f, printf('%d', '12abc') AS n, printf('%s', 1.5) AS s, printf('%f', 2) AS r, printf('%.1f', 2.25) AS h, printf('%d', 2.7) AS t",
+  "columns": [
+   "p",
+   "f",
+   "n",
+   "s",
+   "r",
+   "h",
+   "t"
+  ],
+  "rows": [
+   [
+    "03.14|42|   42|42   |ff|FF|ab|        ab|ab        |%|7|abc",
+    "1-2",
+    "12",
+    "1.5",
+    "2.000000",
+    "2.3",
+    "2"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT printf('%s costs $%.2f', Name, UnitPrice) AS line FROM Track WHERE TrackId <= 2 ORDER BY TrackId",
+  "columns": [
+   "line"
+  ],
+  "rows": [
+   [
+    "For Those About To Rock (We Salute You) costs $0.99"
+   ],
+   [
+    "Balls to the Wall costs $0.99"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT 'abc' GLOB 'a*' AS a, 'abc' GLOB 'A*' AS b, 'a1' GLOB 'a[0-9]' AS c, 'ab' GLOB 'a[^0-9]' AS d, 'a' GLOB 'a?' AS e, 'a*' GLOB 'a[*]' AS f, 'ABC' GLOB '*' AS g, NULL GLOB 'a' AS h, 'abc' NOT GLOB 'x*' AS i",
+  "columns": [
+   "a",
+   "b",
+   "c",
+   "d",
+   "e",
+   "f",
+   "g",
+   "h",
+   "i"
+  ],
+  "rows": [
+   [
+    1,
+    0,
+    1,
+    1,
+    0,
+    1,
+    1,
+    null,
+    1
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE Name GLOB 'A*[0-9]' ORDER BY Name",
+  "columns": [
+   "Name"
+  ],
+  "rows": []
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE Name GLOB '*[0-9]*' ORDER BY Name",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "The 12 Cellists of The Berlin Philharmonic"
+   ],
+   [
+    "U2"
+   ],
+   [
+    "UB40"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT iif(1, 'y', 'n') AS a, iif(NULL, 'y', 'n') AS b, sign(-3.5) AS c, sign(0) AS d, sign(7) AS e, sign('x') AS f, sign(NULL) AS g, unicode('A') AS h, unicode('é') AS i, char(65, 66, 233) AS j, instr(x'0102030203', x'0203') AS k, instr('abc', x'62') AS l",
+  "columns": [
+   "a",
+   "b",
+   "c",
+   "d",
+   "e",
+   "f",
+   "g",
+   "h",
+   "i",
+   "j",
+   "k",
+   "l"
+  ],
+  "rows": [
+   [
+    "y",
+    "n",
+    -1,
+    0,
+    1,
+    null,
+    null,
+    65,
+    233,
+    "ABé",
+    2,
+    2
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT 'a' COLLATE NOCASE = 'A' AS a, 'a' = 'A' COLLATE NOCASE AS b, 'a' = 'A' AS c, 'a ' = 'a' COLLATE RTRIM AS d, 'b' < 'a' COLLATE NOCASE AS e, 'B' < 'a' AS f, 1 IS DISTINCT FROM 1 AS g, 1 IS NOT DISTINCT FROM NULL AS h, NULL IS DISTINCT FROM NULL AS i, 1 IS DISTINCT FROM 2 AS j",
+  "columns": [
+   "a",
+   "b",
+   "c",
+   "d",
+   "e",
+   "f",
+   "g",
+   "h",
+   "i",
+   "j"
+  ],
+  "rows": [
+   [
+    1,
+    1,
+    0,
+    1,
+    0,
+    1,
+    0,
+    0,
+    0,
+    1
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Composer FROM Track WHERE TrackId < 5 ORDER BY Composer NULLS LAST",
+  "columns": [
+   "Composer"
+  ],
+  "rows": [
+   [
+    "Angus Young, Malcolm Young, Brian Johnson"
+   ],
+   [
+    "F. Baltes, R.A. Smith-Diesel, S. Kaufman, U. Dirkscneider & W. Hoffman"
+   ],
+   [
+    "F. Baltes, S. Kaufman, U. Dirkscneider & W. Hoffman"
+   ],
+   [
+    null
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Composer FROM Track WHERE TrackId < 5 ORDER BY Composer DESC NULLS FIRST",
+  "columns": [
+   "Composer"
+  ],
+  "rows": [
+   [
+    null
+   ],
+   [
+    "F. Baltes, S. Kaufman, U. Dirkscneider & W. Hoffman"
+   ],
+   [
+    "F. Baltes, R.A. Smith-Diesel, S. Kaufman, U. Dirkscneider & W. Hoffman"
+   ],
+   [
+    "Angus Young, Malcolm Young, Brian Johnson"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE ArtistId <= 5 ORDER BY Name COLLATE NOCASE DESC",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "Alice In Chains"
+   ],
+   [
+    "Alanis Morissette"
+   ],
+   [
+    "Aerosmith"
+   ],
+   [
+    "Accept"
+   ],
+   [
+    "AC/DC"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE Name = 'ac/dc' COLLATE NOCASE",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "AC/DC"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n FROM Artist WHERE Name = 'ac/dc'",
+  "columns": [
+   "n"
+  ],
+  "rows": [
+   [
+    0
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE Name COLLATE NOCASE IN ('ac/dc', 'ACCEPT') ORDER BY Name",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "AC/DC"
+   ],
+   [
+    "Accept"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE Name COLLATE NOCASE BETWEEN 'aa' AND 'ab' ORDER BY ArtistId",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "Aaron Goldberg"
+   ],
+   [
+    "Aaron Copland & London Symphony Orchestra"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name COLLATE NOCASE AS n, COUNT(*) AS c FROM Artist WHERE Name IN ('AC/DC', 'Accept') GROUP BY n ORDER BY n",
+  "columns": [
+   "n",
+   "c"
+  ],
+  "rows": [
+   [
+    "AC/DC",
+    1
+   ],
+   [
+    "Accept",
+    1
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT BillingCountry FROM Invoice WHERE InvoiceId <= 6 ORDER BY BillingCountry COLLATE NOCASE, InvoiceId",
+  "columns": [
+   "BillingCountry"
+  ],
+  "rows": [
+   [
+    "Belgium"
+   ],
+   [
+    "Canada"
+   ],
+   [
+    "Germany"
+   ],
+   [
+    "Germany"
+   ],
+   [
+    "Norway"
+   ],
+   [
+    "USA"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ReportsTo, COUNT(*) AS n FROM Employee GROUP BY ReportsTo ORDER BY ReportsTo NULLS LAST",
+  "columns": [
+   "ReportsTo",
+   "n"
+  ],
+  "rows": [
+   [
+    1,
+    2
+   ],
+   [
+    2,
+    3
+   ],
+   [
+    6,
+    2
+   ],
+   [
+    null,
+    1
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT t.Name FROM Track t WHERE t.Name GLOB '[0-9]*' ORDER BY t.TrackId LIMIT 5",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "20 Flight Rock"
+   ],
+   [
+    "13 Years Of Grief"
+   ],
+   [
+    "200 Years Old"
+   ],
+   [
+    "1° De Julho"
+   ],
+   [
+    "16 Toneladas"
+   ]
+  ]
  }
 ]

@@ -121,7 +121,7 @@ def indexSeeksReadFewerPages(): Unit \ {Assert, Fs.FileRead} =
 
 @Test
 def indexCollationGuard(): Unit \ Assert =
-    // b_a_id is usable; b_v_nocase (COLLATE NOCASE) is not
+    // both indexes are usable, but b_v_nocase (COLLATE NOCASE) does not serve a BINARY comparison
     let result = run {
         let entries = Schema.load();
         let usable = Schema.usableIndexes("b", entries) |> List.map(i -> i#name);
@@ -132,7 +132,7 @@ def indexCollationGuard(): Unit \ Assert =
         (usable, String.trim(plan1), String.trim(plan2), rows, joined)
     } with Pager.runWithBytes(Fixtures.bytes(Fixtures.joins()))
       with Fail.toResult;
-    Assert.assertEq(expected = Ok(("b_a_id" :: Nil,
+    Assert.assertEq(expected = Ok(("b_a_id" :: "b_v_nocase" :: Nil,
         "SEARCH b USING INDEX b_a_id (a_id=?)\n  FILTER\nPROJECT 3 columns",
         "SCAN b\n  FILTER\nPROJECT 3 columns",
         Vector#{ixi(10i64)} :: Vector#{ixi(11i64)} :: Nil,

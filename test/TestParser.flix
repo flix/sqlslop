@@ -97,6 +97,17 @@ def parserJoins(): Unit \ Assert =
     Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from a join b on a.id = b.id using (id)")))
 
 @Test
+def parserCollateGlobNulls(): Unit \ Assert =
+    Assert.assertEq(expected = "(a = ('b' COLLATE NOCASE))", expr("a = 'b' COLLATE NOCASE"));
+    Assert.assertEq(expected = "((a COLLATE nocase) = 'b')", expr("a collate nocase = 'b'"));
+    Assert.assertEq(expected = "(a GLOB 'x*')", expr("a glob 'x*'"));
+    Assert.assertEq(expected = "(a NOT GLOB 'x*')", expr("a not glob 'x*'"));
+    Assert.assertEq(expected = "(a IS NOT b)", expr("a is distinct from b"));
+    Assert.assertEq(expected = "(a IS b)", expr("a is not distinct from b"));
+    Assert.assertEq(expected = "SELECT * FROM t ORDER BY a ASC NULLS LAST, b DESC NULLS FIRST, c ASC", stmt("select * from t order by a nulls last, b desc nulls first, c"));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from t order by a nulls")))
+
+@Test
 def parserCtes(): Unit \ Assert =
     Assert.assertEq(expected = "WITH t AS (SELECT 1 AS x) SELECT x FROM t", stmt("with t as (select 1 as x) select x from t"));
     Assert.assertEq(expected = "WITH RECURSIVE n (x) AS (SELECT 1 UNION ALL SELECT (x + 1) FROM n WHERE (x < 5)) SELECT x FROM n ORDER BY x ASC",
@@ -167,7 +178,8 @@ def parserCreateTableTableConstraints(): Unit \ Assert =
 def parserCreateIndex(): Unit \ Assert =
     Assert.assertEq(expected = "CREATE INDEX IFK_TrackAlbumId ON Track (AlbumId ASC)",
         stmt("CREATE INDEX [IFK_TrackAlbumId] ON [Track] ([AlbumId])"));
-    Assert.assertEq(expected = "CREATE UNIQUE INDEX i ON t (a DESC, (b + 1) COLLATE nocase ASC) WHERE (a > 0)",
+    // COLLATE binds tightest, so it attaches to the 1 here, as in SQLite
+    Assert.assertEq(expected = "CREATE UNIQUE INDEX i ON t (a DESC, (b + (1 COLLATE nocase)) ASC) WHERE (a > 0)",
         stmt("create unique index if not exists i on t (a desc, b + 1 collate nocase asc) where a > 0"))
 
 @Test
@@ -175,4 +187,4 @@ def parserRejectsUnsupportedStatements(): Unit \ Assert =
     Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END")));
     Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("CREATE TABLE t AS SELECT 1")));
     Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("CREATE TABLE t (a INTEGER GENERATED ALWAYS AS (1))")));
-    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select a glob 'x*' from t")))
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select a match 'x*' from t")))

@@ -197,3 +197,31 @@ WITH g AS (SELECT GenreId, Name FROM Genre WHERE Name LIKE '%Rock%') SELECT g.Na
 SELECT x FROM (WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x * 2 FROM n WHERE x < 50) SELECT x FROM n) ORDER BY x DESC LIMIT 3
 WITH RECURSIVE dates(d) AS (SELECT 2009 UNION ALL SELECT d + 1 FROM dates WHERE d < 2013) SELECT d, (SELECT COUNT(*) FROM Invoice WHERE InvoiceDate LIKE (d || '%')) AS invoices FROM dates ORDER BY d
 WITH artists AS (SELECT ArtistId, Name FROM Artist WHERE ArtistId <= 3 UNION ALL SELECT ArtistId, Name FROM Artist WHERE ArtistId = 274) SELECT Name FROM artists ORDER BY ArtistId
+# ---- M13: GLOB, collations, NULLS FIRST/LAST, IS DISTINCT FROM, more functions, date/time
+SELECT strftime('%Y', InvoiceDate) AS y, COUNT(*) AS n, SUM(Total) AS revenue FROM Invoice GROUP BY y ORDER BY y
+SELECT COUNT(*) AS n FROM Invoice WHERE date(InvoiceDate) >= date('2012-12-31', 'start of month', '-2 months')
+SELECT InvoiceId, date(InvoiceDate, '+30 days') AS due, strftime('%m/%d/%Y', InvoiceDate) AS us, strftime('%j', InvoiceDate) AS doy, strftime('%w', InvoiceDate) AS dow FROM Invoice WHERE InvoiceId <= 3 ORDER BY InvoiceId
+SELECT date('2009-01-31', '+1 month') AS a, date('2009-03-31', '-1 month') AS b, datetime('2009-01-01 10:20:30', '+1.5 hours') AS c, date('2009-01-01', 'start of year', '-1 day') AS d, date('2009-02-15', 'start of month', '+1 month', '-1 day') AS e
+SELECT julianday('2000-01-01 12:00:00') AS a, julianday('2009-01-01') AS b, unixepoch('2009-01-01 00:00:00') AS c, datetime(1230768000, 'unixepoch') AS d, date(2454833) AS e, strftime('%Y-%m-%d %H:%M:%S', 2454833.5) AS f
+SELECT strftime('%Y|%m|%d|%H|%M|%S|%s|%j|%w|%f|%J|%%', '2012-02-29 13:45:06.789') AS a, date('2012-02-30') AS b, date('not a date') AS c, date(NULL) AS d, time('2012-02-29 13:45:06') AS e, datetime('2012-02-29T13:45') AS f, date('2012-02-29', 'weekday 0') AS g, date('2012-02-29', 'weekday 3') AS h
+SELECT strftime('%s', '1970-01-02') AS a, strftime('%J', '1970-01-01') AS b, julianday('1970-01-01') AS c, unixepoch('1970-01-01 00:00:01.9') AS d, date('2000-02-29', '+1 year') AS e, datetime('2020-01-01', '+90 minutes', '-30 seconds') AS f, date('2009-01-01', '+1 month', '+1 month') AS g
+SELECT strftime('%Y-%m', InvoiceDate) AS ym, COUNT(*) AS n FROM Invoice WHERE InvoiceDate BETWEEN '2010-01-01' AND '2010-03-31 23:59:59' GROUP BY ym ORDER BY ym
+SELECT e.LastName, date(e.HireDate, '+10 years') AS tenth, (julianday('2014-01-01') - julianday(e.HireDate)) / 365.25 > 10 AS veteran FROM Employee e ORDER BY e.EmployeeId
+SELECT printf('%05.2f|%d|%5d|%-5d|%x|%X|%s|%10s|%-10s|%%|%i|%.3s', 3.14159, 42, 42, 42, 255, 255, 'ab', 'ab', 'ab', 7, 'abcdef') AS p, format('%d-%d', 1, 2) AS f, printf('%d', '12abc') AS n, printf('%s', 1.5) AS s, printf('%f', 2) AS r, printf('%.1f', 2.25) AS h, printf('%d', 2.7) AS t
+SELECT printf('%s costs $%.2f', Name, UnitPrice) AS line FROM Track WHERE TrackId <= 2 ORDER BY TrackId
+SELECT 'abc' GLOB 'a*' AS a, 'abc' GLOB 'A*' AS b, 'a1' GLOB 'a[0-9]' AS c, 'ab' GLOB 'a[^0-9]' AS d, 'a' GLOB 'a?' AS e, 'a*' GLOB 'a[*]' AS f, 'ABC' GLOB '*' AS g, NULL GLOB 'a' AS h, 'abc' NOT GLOB 'x*' AS i
+SELECT Name FROM Artist WHERE Name GLOB 'A*[0-9]' ORDER BY Name
+SELECT Name FROM Artist WHERE Name GLOB '*[0-9]*' ORDER BY Name
+SELECT iif(1, 'y', 'n') AS a, iif(NULL, 'y', 'n') AS b, sign(-3.5) AS c, sign(0) AS d, sign(7) AS e, sign('x') AS f, sign(NULL) AS g, unicode('A') AS h, unicode('é') AS i, char(65, 66, 233) AS j, instr(x'0102030203', x'0203') AS k, instr('abc', x'62') AS l
+SELECT 'a' COLLATE NOCASE = 'A' AS a, 'a' = 'A' COLLATE NOCASE AS b, 'a' = 'A' AS c, 'a ' = 'a' COLLATE RTRIM AS d, 'b' < 'a' COLLATE NOCASE AS e, 'B' < 'a' AS f, 1 IS DISTINCT FROM 1 AS g, 1 IS NOT DISTINCT FROM NULL AS h, NULL IS DISTINCT FROM NULL AS i, 1 IS DISTINCT FROM 2 AS j
+SELECT Composer FROM Track WHERE TrackId < 5 ORDER BY Composer NULLS LAST
+SELECT Composer FROM Track WHERE TrackId < 5 ORDER BY Composer DESC NULLS FIRST
+SELECT Name FROM Artist WHERE ArtistId <= 5 ORDER BY Name COLLATE NOCASE DESC
+SELECT Name FROM Artist WHERE Name = 'ac/dc' COLLATE NOCASE
+SELECT COUNT(*) AS n FROM Artist WHERE Name = 'ac/dc'
+SELECT Name FROM Artist WHERE Name COLLATE NOCASE IN ('ac/dc', 'ACCEPT') ORDER BY Name
+SELECT Name FROM Artist WHERE Name COLLATE NOCASE BETWEEN 'aa' AND 'ab' ORDER BY ArtistId
+SELECT Name COLLATE NOCASE AS n, COUNT(*) AS c FROM Artist WHERE Name IN ('AC/DC', 'Accept') GROUP BY n ORDER BY n
+SELECT BillingCountry FROM Invoice WHERE InvoiceId <= 6 ORDER BY BillingCountry COLLATE NOCASE, InvoiceId
+SELECT ReportsTo, COUNT(*) AS n FROM Employee GROUP BY ReportsTo ORDER BY ReportsTo NULLS LAST
+SELECT t.Name FROM Track t WHERE t.Name GLOB '[0-9]*' ORDER BY t.TrackId LIMIT 5
