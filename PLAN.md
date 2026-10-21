@@ -342,3 +342,41 @@ In rough order of value: subqueries in `FROM` and `IN`; a warning when a
 b-trees are already readable); a `LIKE 'prefix%'` range on indexed text
 columns; `GLOB`; date/time functions; UTF-16 text (needs a decoder, since
 the standard library only reads UTF-8).
+
+## 9. Phase 2: SQL coverage, still read-only
+
+Eight more milestones in dependency order. Each keeps the rules of phase 1:
+`check` and `test` green, every feature proven by golden queries that
+Python's `sqlite3` (3.40) answers on the Chinook file, pure Flix, no writes.
+Where Chinook lacks a feature (`WITHOUT ROWID`, a text index), the fixture
+generator provides it. The engine's architecture stays: parser → binder →
+`Plan` enum → push-based `Exec` over `Emit[Row]`.
+
+| # | Deliverable | Proof |
+|---|---|---|
+| M9 | **Derived tables, views, `USING`/`NATURAL`.** `FROM (SELECT …) [AS a]` plans the inner query and exposes its result columns as a table scope; `CREATE VIEW` entries in `sqlite_schema` parse and a view name in `FROM` inlines its `SELECT`; `JOIN … USING (c, …)` and `NATURAL JOIN` rewrite to `ON` with the shared columns projected once. | Golden: `SELECT artist, n FROM (SELECT ar.Name AS artist, COUNT(*) AS n FROM Artist ar JOIN Album al USING (ArtistId) GROUP BY ar.ArtistId) WHERE n > 10 ORDER BY n DESC, artist`; a view fixture generated with `CREATE VIEW` (Chinook has none) answered through the view; `explain` shows the derived table as a nested plan. |
+| M10 | **Subqueries in expressions.** `IN (SELECT …)`, `NOT IN`, `EXISTS`/`NOT EXISTS`, scalar subqueries (`= (SELECT …)`, in result columns), first uncorrelated (evaluated once, cached), then correlated (outer slots visible inside; re-evaluated per outer row, with the inner plan's access paths keyed on the outer values exactly as joins are). Three-valued `IN` with NULLs in the subquery result. | Golden: `WHERE AlbumId IN (SELECT AlbumId FROM Album WHERE ArtistId = 1)`; `WHERE NOT EXISTS (SELECT 1 FROM Invoice i WHERE i.CustomerId = c.CustomerId)`; `SELECT Name, (SELECT COUNT(*) FROM Track t WHERE t.AlbumId = al.AlbumId) AS n FROM Album al`; `WHERE Total = (SELECT MAX(Total) FROM Invoice)`; the NULL case `WHERE x NOT IN (SELECT nullable_col …)` returning no rows. Page counts: the correlated count-per-album query seeks `IFK_TrackAlbumId` per outer row. |
+| M11 | **Compound `SELECT` and the remaining join kinds.** `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT` (left-associative, `ORDER BY`/`LIMIT` applying to the whole compound, column count checked); `VALUES (…), (…)` as a table; `RIGHT JOIN` and `FULL OUTER JOIN` (SQLite 3.39+). | Golden: customers and employees in one list with `UNION`; `EXCEPT` of artists with and without albums; `INTERSECT` of genres on two playlists; `FULL JOIN` of `Playlist` and a filtered `PlaylistTrack`; `SELECT * FROM (VALUES (1,'a'),(2,'b'))`. |
+| M12 | **Common table expressions.** `WITH name [(cols)] AS (SELECT …), … SELECT …` as named derived tables, then `WITH RECURSIVE` (initial `SELECT` `UNION [ALL]` recursive step, evaluated as a queue until no new rows; `LIMIT` on the recursive query honoured as a safety stop). | Golden: the classic `Employee.ReportsTo` hierarchy with depth and path (`GROUP_CONCAT` of names); a numbers CTE `1..100` summed; a CTE referenced twice in the main query. A cycle guard test: a recursive query without a stop condition fails with a clear error after a configurable row limit instead of hanging. |
+| M13 | **Expressions, functions and collations.** `GLOB`; `COLLATE NOCASE`/`RTRIM`/`BINARY` on expressions and `ORDER BY`, and NOCASE indexes becoming usable for seeks; `ORDER BY … NULLS FIRST/LAST`; `IS [NOT] DISTINCT FROM`; `IIF`, `SIGN`, `PRINTF`/`FORMAT` (the `%d %s %f %x %%` subset), `UNICODE`/`CHAR`, `INSTR` on blobs, `RANDOM` excluded (not golden-able); the date/time functions `DATE`, `TIME`, `DATETIME`, `JULIANDAY`, `STRFTIME`, `UNIXEPOCH` with the common modifiers (`start of month`, `+N days`, `weekday N`, `localtime` excluded). Chinook stores dates as text, so these unlock its reports. | Golden: revenue per year `STRFTIME('%Y', InvoiceDate)`; invoices in the last quarter of 2012 via `DATE(InvoiceDate, 'start of month', '-2 months')`; `ORDER BY Composer NULLS LAST`; `WHERE Name GLOB 'A*[0-9]'`; `PRINTF('%05.2f', UnitPrice)`; `WHERE Name = 'ac/dc' COLLATE NOCASE` using the index on a generated NOCASE fixture. |
+| M14 | **Window functions.** `OVER (PARTITION BY … ORDER BY …)` with `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`/`LEAD`, `FIRST_VALUE`/`LAST_VALUE`, and the aggregates `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` as windows; the default frame (`RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`) plus explicit `ROWS BETWEEN n PRECEDING AND m FOLLOWING`; named windows (`WINDOW w AS (…)`). A new `Window` operator after `Sort`, evaluating per partition. | Golden: top 3 tracks per genre by `Milliseconds` with `ROW_NUMBER() OVER (PARTITION BY GenreId ORDER BY Milliseconds DESC)`; running total of invoice `Total` per customer; `LAG(InvoiceDate) OVER (PARTITION BY CustomerId ORDER BY InvoiceDate)` gaps; a 3-row moving average over `Track.Bytes`. |
+| M15 | **`WITHOUT ROWID` tables and index-driven access.** Tables whose rows live in an index b-tree keyed by the primary key (`forEachIndexEntry` already walks them): binding where the key columns play the rowid's role, seeks by key prefix; covering indexes (skip the rowid seek when the index holds every needed column, reported as `USING COVERING INDEX`); `ORDER BY` satisfied by an index's order (drop the `Sort`); `LIKE 'prefix%'` as a text range. | Generator fixture with a `WITHOUT ROWID` table and a composite text key, round-tripped and seeked; Chinook: `SELECT AlbumId FROM Track WHERE AlbumId = 1` reads no `Track` pages; `SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 1 ORDER BY TrackId` plans no `Sort`; page counts asserted through the counting pager. |
+| M16 | **Performance and a second real file**, so the growing golden suite stays under a minute. Hash joins for unkeyed equality joins; `LIMIT` early termination through a `Stop` effect honoured by the scans; join reordering by access-path selectivity; the Sakila SQLite port (2.1 MB, written by SQLite, with views, overflow pages and more indexes) added as a second golden target with its own query list. | The full suite (both files, all golden queries) under 60 s in CI; `Album, Track WHERE t.AlbumId = a.AlbumId` without an index plans a hash join and reads each table once; `SELECT * FROM Track LIMIT 1` reads under 5 pages; every Sakila golden query matches Python. |
+
+### 9.1 Order and dependencies
+
+M9 (derived tables) is the foundation: M10's subqueries, M11's compounds and
+M12's CTEs are all "a `SELECT` used where a table or a value is expected",
+and share its machinery for planning a nested query and reading its rows.
+M12's recursion needs M11's `UNION ALL`. M13 and M14 are independent of each
+other and of M15; M13 should precede M14 only because window frames reuse the
+collation-aware comparison. M15 is the one milestone that touches the file
+format again. M16 can start any time after M10 and is the natural companion
+to the suite growing past a hundred and fifty queries.
+
+### 9.2 What stays out
+
+Writes of any kind, `ATTACH`, virtual tables (FTS, R-tree, JSON1's table
+functions), `PRAGMA` beyond what `info` already shows, user-defined
+functions, and `localtime` date modifiers (time zones). Each is either a
+write path, an extension, or environment-dependent and so not golden-able.
