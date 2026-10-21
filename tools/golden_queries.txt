@@ -131,3 +131,29 @@ SELECT typeof(x) AS t FROM (SELECT ArtistId AS x FROM Artist LIMIT 1) WHERE x = 
 SELECT ar.Name, al.Title FROM Artist ar LEFT JOIN Album al USING (ArtistId) WHERE al.AlbumId IS NULL ORDER BY ar.Name LIMIT 3
 SELECT COUNT(*) AS n FROM (SELECT * FROM (SELECT * FROM Track WHERE AlbumId = 1))
 SELECT d.AlbumId, COUNT(*) AS n FROM Track t JOIN (SELECT AlbumId FROM Album WHERE Title LIKE 'B%') d ON d.AlbumId = t.AlbumId GROUP BY d.AlbumId ORDER BY n DESC, d.AlbumId LIMIT 3
+# ---- M10: subqueries in expressions
+SELECT TrackId, Name FROM Track WHERE AlbumId IN (SELECT AlbumId FROM Album WHERE ArtistId = 1) ORDER BY TrackId
+SELECT Name FROM Artist WHERE ArtistId NOT IN (SELECT ArtistId FROM Album) ORDER BY Name LIMIT 5
+SELECT c.CustomerId, c.LastName FROM Customer c WHERE NOT EXISTS (SELECT 1 FROM Invoice i WHERE i.CustomerId = c.CustomerId AND i.Total > 20) ORDER BY c.CustomerId LIMIT 5
+SELECT al.Title, (SELECT COUNT(*) FROM Track t WHERE t.AlbumId = al.AlbumId) AS n FROM Album al WHERE al.ArtistId = 1 ORDER BY al.AlbumId
+SELECT InvoiceId, Total FROM Invoice WHERE Total = (SELECT MAX(Total) FROM Invoice)
+SELECT COUNT(*) AS n FROM Track WHERE AlbumId NOT IN (SELECT AlbumId FROM Album)
+SELECT COUNT(*) AS n FROM Customer WHERE SupportRepId NOT IN (SELECT ReportsTo FROM Employee)
+SELECT COUNT(*) AS n FROM Employee WHERE EmployeeId IN (SELECT ReportsTo FROM Employee)
+SELECT Name FROM Genre g WHERE EXISTS (SELECT 1 FROM Track t WHERE t.GenreId = g.GenreId AND t.Milliseconds > 1500000) ORDER BY Name
+SELECT (SELECT COUNT(*) FROM Album) AS albums, (SELECT COUNT(*) FROM Artist) AS artists, (SELECT Name FROM Artist ORDER BY ArtistId LIMIT 1) AS first_artist
+SELECT ar.Name FROM Artist ar WHERE (SELECT COUNT(*) FROM Album al WHERE al.ArtistId = ar.ArtistId) > 5 ORDER BY ar.Name
+SELECT t.Name, t.UnitPrice FROM Track t WHERE t.UnitPrice > (SELECT AVG(UnitPrice) FROM Track) ORDER BY t.TrackId LIMIT 3
+SELECT c.Country, (SELECT SUM(i.Total) FROM Invoice i WHERE i.CustomerId = c.CustomerId) AS spent FROM Customer c WHERE c.CustomerId <= 3 ORDER BY c.CustomerId
+SELECT Name FROM Track WHERE TrackId IN (SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 18) ORDER BY TrackId
+SELECT COUNT(*) AS n FROM Track t WHERE t.GenreId IN (SELECT GenreId FROM Genre WHERE Name LIKE '%Rock%')
+SELECT al.Title FROM Album al WHERE EXISTS (SELECT 1 FROM Track t WHERE t.AlbumId = al.AlbumId AND t.Composer IS NULL) AND NOT EXISTS (SELECT 1 FROM Track t WHERE t.AlbumId = al.AlbumId AND t.Composer IS NOT NULL) ORDER BY al.AlbumId LIMIT 3
+SELECT x FROM (SELECT ArtistId AS x FROM Artist) WHERE x IN (SELECT ArtistId FROM Album WHERE Title LIKE 'A%') ORDER BY x LIMIT 5
+SELECT g.Name, (SELECT MAX(Milliseconds) FROM Track t WHERE t.GenreId = g.GenreId) AS longest FROM Genre g WHERE g.GenreId <= 3 ORDER BY g.GenreId
+SELECT COUNT(*) AS n FROM Invoice i WHERE i.Total > (SELECT AVG(Total) FROM Invoice i2 WHERE i2.CustomerId = i.CustomerId)
+SELECT TrackId FROM Track WHERE TrackId = (SELECT MAX(TrackId) FROM Track WHERE AlbumId = 1)
+SELECT 1 IN (SELECT 1) AS a, 2 IN (SELECT 1) AS b, NULL IN (SELECT 1) AS c, 1 NOT IN (SELECT NULL) AS d, 1 IN (SELECT 2 WHERE 0) AS e, EXISTS (SELECT 1 WHERE 0) AS f, (SELECT 1 WHERE 0) AS g, (SELECT 5) AS h
+SELECT ar.Name FROM Artist ar WHERE EXISTS (SELECT 1 FROM Album al WHERE al.ArtistId = ar.ArtistId AND EXISTS (SELECT 1 FROM Track t WHERE t.AlbumId = al.AlbumId AND t.GenreId = 2)) ORDER BY ar.Name LIMIT 5
+SELECT CustomerId FROM Customer WHERE CustomerId IN (SELECT CustomerId FROM Invoice GROUP BY CustomerId HAVING SUM(Total) > 45) ORDER BY CustomerId
+SELECT al.AlbumId, al.Title FROM Album al WHERE al.AlbumId = (SELECT t.AlbumId FROM Track t WHERE t.AlbumId = al.AlbumId ORDER BY t.Milliseconds DESC LIMIT 1) AND al.ArtistId = 1 ORDER BY al.AlbumId
+SELECT Title FROM Album WHERE ArtistId = '1' AND AlbumId IN (SELECT AlbumId FROM Track WHERE UnitPrice = '0.99') ORDER BY AlbumId

@@ -86,6 +86,16 @@ pub mod SqlSlop.Plan {
         case Case(Option[BExpr], List[(BExpr, BExpr)], Option[BExpr])
         case Cast(BExpr, Affinity)
         case Call(String, List[BExpr])
+        // a column of an enclosing query: slot in the environment row, affinity
+        case Env(Int32, Affinity)
+        // `x [NOT] IN (values)` of a materialised uncorrelated subquery, with the subquery column's affinity
+        case InSet(Bool, BExpr, Affinity, List[Value])
+        // `x [NOT] IN (SELECT …)`: negated, subject, plan, column affinity, highest slot of this query it reads (-1 if none)
+        case InSub(Bool, BExpr, Plan, Affinity, Int32)
+        // `[NOT] EXISTS (SELECT …)`: negated, plan, highest slot of this query it reads
+        case ExistsSub(Bool, Plan, Int32)
+        // `(SELECT …)`: plan, highest slot of this query it reads
+        case ScalarSub(Plan, Int32)
     }
 
     ///
@@ -109,15 +119,32 @@ pub mod SqlSlop.Plan {
         relation = Relation, hidden = List[String]
     }
 
-    type alias Scope = { tables = List[TableScope], width = Int32 }
+    ///
+    /// An enclosing query's FROM items and where its row starts in the environment.
+    ///
+    type alias Level = { tables = List[TableScope], base = Int32 }
+
+    ///
+    /// The binding context of one query: its FROM items and row width, the
+    /// enclosing queries (outermost first), and the width of the environment
+    /// row those enclosing queries form at run time.
+    ///
+    type alias Scope = { tables = List[TableScope], width = Int32, outers = List[Level], envWidth = Int32 }
 
     ///
     /// Binds and plans `s` against the schema entries.
     ///
-    pub def plan(s: Select, entries: List[Entry]): Query \ Fail = region rc {
+    pub def plan(s: Select, entries: List[Entry]): Query \ Fail = planIn(s, entries, Nil, 0)
+
+    ///
+    /// Plans a query nested in the enclosing levels `outers`, whose rows form
+    /// an environment of `envWidth` slots at run time.
+    ///
+    def planIn(s: Select, entries: List[Entry], outers: List[Level], envWidth: Int32): Query \ Fail = region rc {
         // FROM: tables and their slot ranges
+        let scopeOf = (tables, width) -> { tables = tables, width = width, outers = outers, envWidth = envWidth };
         let (scope, firstTable, joinScopes) = match s#source {
-            case None => (emptyScope(), None, Nil)
+            case None => (scopeOf(Nil, 0), None, Nil)
             case Some((t, joins)) =>
                 let first = tableScope(t, 0, entries);
                 let (joined, _) = List.foldLeft((acc, j) -> {
@@ -129,14 +156,14 @@ pub mod SqlSlop.Plan {
                         else j#usingCols;
                     let sc = { tableName = sc0#tableName, asName = sc0#asName, columns = sc0#columns, offset = sc0#offset, width = sc0#width,
                                rowidSlot = sc0#rowidSlot, indexes = sc0#indexes, relation = sc0#relation, hidden = List.map(String.toLowerCase, shared) };
-                    let next = { tables = List.append(soFar#tables, sc :: Nil), width = soFar#width + sc#width };
+                    let next = scopeOf(List.append(soFar#tables, sc :: Nil), soFar#width + sc#width);
                     (List.append(scopes, (j, sc, shared) :: Nil), next)
-                }, (Nil, { tables = first :: Nil, width = first#width }), joins);
+                }, (Nil, scopeOf(first :: Nil, first#width)), joins);
                 let all = first :: List.map(x -> { let (_, sc, _) = x; sc }, joined);
-                ({ tables = all, width = List.foldLeft((w, sc) -> w + sc#width, 0, all) }, Some(first), joined)
+                (scopeOf(all, List.foldLeft((w, sc) -> w + sc#width, 0, all)), Some(first), joined)
         };
         // WHERE, split into conjuncts and placed as early as possible
-        let filter = Option.map(e -> bindExpr(e, scope, None), s#filter);
+        let filter = Option.map(e -> bindExpr(e, scope, None, entries), s#filter);
         let conjs = Option.map(conjuncts, filter) |> Option.getWithDefault(Nil);
         let source = match firstTable {
             case None => Plan.Single
@@ -147,13 +174,13 @@ pub mod SqlSlop.Plan {
         let joined = List.foldLeft((acc, js) -> {
             let (plan0, scopeSoFar) = acc;
             let (j, sc, shared) = js;
-            let scopeHere = { tables = List.append(scopeSoFar#tables, sc :: Nil), width = scopeSoFar#width + sc#width };
+            let scopeHere = scopeOf(List.append(scopeSoFar#tables, sc :: Nil), scopeSoFar#width + sc#width);
             // USING / NATURAL: equalities between the leftmost column of that name and the right one
             let usingConjs = List.map(name -> match (findLeftmost(name, scopeSoFar), columnSlot(name, sc)) {
                 case (Some((ls, la)), Some((rs, ra))) => BExpr.Binary(BinOp.Eq, BExpr.Col(ls, la), BExpr.Col(rs, ra))
                 case _ => Fail.fail(SqlError.Runtime("cannot join using column ${name} - column not present in both tables"))
             }, shared);
-            let on = Option.map(e -> bindExpr(e, scopeHere, None), j#on);
+            let on = Option.map(e -> bindExpr(e, scopeHere, None, entries), j#on);
             let off = sc#offset;
             let mine = List.filter(c -> maxSlot(c) >= off and maxSlot(c) < off + sc#width, conjs);
             let onConjs = List.append(Option.map(conjuncts, on) |> Option.getWithDefault(Nil), usingConjs);
@@ -165,7 +192,7 @@ pub mod SqlSlop.Plan {
                     Plan.NestedLoop(plan0, sc#relation, kind, conjoin(all), chooseAccess(sc, all))
             };
             (plan1, scopeHere)
-        }, (source, { tables = Option.toList(firstTable), width = Option.map(f -> f#width, firstTable) |> Option.getWithDefault(0) }), joinScopes);
+        }, (source, scopeOf(Option.toList(firstTable), Option.map(f -> f#width, firstTable) |> Option.getWithDefault(0))), joinScopes);
         let (filtered, _) = joined;
         // conjuncts that reference no table at all (e.g. WHERE 0) when there is no FROM
         let filtered1 = match firstTable {
@@ -177,28 +204,28 @@ pub mod SqlSlop.Plan {
             or List.exists(c -> match c { case ResultColumn.Col(e, _, _) => Ast.containsAggregate(e) case _ => false }, s#columns)
             or List.exists(o -> Ast.containsAggregate(fst(o)), s#orderBy);
         let aggs = if (aggMode) Some(MutList.empty(rc)) else None;
-        let (projection, names) = bindResultColumns(s#columns, scope, aggs);
+        let (projection, names) = bindResultColumns(s#columns, scope, aggs, entries);
         let aliases = List.zip(s#columns, projection) |> List.filterMap(p -> match fst(p) {
             case ResultColumn.Col(_, Some(a), _) => Some((String.toLowerCase(a), snd(p)))
             case _ => None
         });
         let aggregated =
             if (aggMode) {
-                let keys = List.map(e -> bindKey(e, scope, aliases, projection), s#groupBy);
-                let having = Option.map(e -> bindWithAliases(e, scope, aggs, aliases, false), s#having);
+                let keys = List.map(e -> bindKey(e, scope, aliases, projection, entries), s#groupBy);
+                let having = Option.map(e -> bindWithAliases(e, scope, aggs, aliases, false, entries), s#having);
                 let specs = match aggs { case Some(l) => List.map(snd, MutList.toList(l)) case None => Nil };
                 let aggPlan = Plan.Aggregate(filtered1, scope#width, keys, specs);
                 match having { case Some(h) => Plan.Filter(aggPlan, h) case None => aggPlan }
             } else filtered1;
-        let orderBy = List.map(o -> (bindOrderKey(fst(o), scope, aggs, aliases, projection), snd(o)), s#orderBy);
+        let orderBy = List.map(o -> (bindOrderKey(fst(o), scope, aggs, aliases, projection, entries), snd(o)), s#orderBy);
         // aggregates first seen in ORDER BY must be included in the aggregate step: rebuild specs
         let aggregated1 = match (aggregated, aggs) {
             case (Plan.Aggregate(child, w, keys, _), Some(l)) => Plan.Aggregate(child, w, keys, List.map(snd, MutList.toList(l)))
             case (Plan.Filter(Plan.Aggregate(child, w, keys, _), h), Some(l)) => Plan.Filter(Plan.Aggregate(child, w, keys, List.map(snd, MutList.toList(l))), h)
             case (p, _) => p
         };
-        let limit = Option.map(e -> bindExpr(e, emptyScope(), None), s#limit);
-        let offset = Option.map(e -> bindExpr(e, emptyScope(), None), s#offset);
+        let limit = Option.map(e -> bindExpr(e, scopeOf(Nil, 0), None, entries), s#limit);
+        let offset = Option.map(e -> bindExpr(e, scopeOf(Nil, 0), None, entries), s#offset);
         let sorted = if (List.isEmpty(orderBy)) aggregated1 else Plan.Sort(aggregated1, orderBy);
         let projected = Plan.Project(sorted, projection);
         let distinct = if (s#distinct) Plan.Distinct(projected) else projected;
@@ -206,13 +233,13 @@ pub mod SqlSlop.Plan {
         { plan = limited, columns = List.toVector(names), affinities = List.toVector(List.map(exprAffinity, projection)) }
     }
 
-    def emptyScope(): Scope = { tables = Nil, width = 0 }
 
     ///
     /// The affinity an expression carries into comparisons and derived tables.
     ///
     pub def exprAffinity(e: BExpr): Affinity = match e {
         case BExpr.Col(_, aff)  => aff
+        case BExpr.Env(_, aff)  => aff
         case BExpr.Cast(_, aff) => aff
         case _                  => Affinity.BlobAffinity
     }
@@ -409,7 +436,76 @@ pub mod SqlSlop.Plan {
             List.foldLeft((m, w) -> Int32.max(m, Int32.max(maxSlot(fst(w)), maxSlot(snd(w)))), m0, ws)
         case BExpr.Cast(a, _)         => maxSlot(a)
         case BExpr.Call(_, args)      => List.foldLeft((m, x) -> Int32.max(m, maxSlot(x)), -1, args)
+        case BExpr.Env(_, _)          => -1
+        case BExpr.InSet(_, a, _, _)  => maxSlot(a)
+        case BExpr.InSub(_, a, _, _, r) => Int32.max(maxSlot(a), r)
+        case BExpr.ExistsSub(_, _, r) => r
+        case BExpr.ScalarSub(_, r)    => r
     }
+
+    ///
+    /// Applies `f` to every expression of a plan, including the plans of
+    /// derived relations. Subquery plans inside expressions are `f`'s business.
+    ///
+    pub def mapExprs(p: Plan, f: BExpr -> BExpr \ ef): Plan \ ef =
+        let rel = r -> match r {
+            case Relation.Derived(sub, w) => Relation.Derived(mapExprs(sub, f), w)
+            case base => base
+        };
+        let acc = a -> match a {
+            case Access.Full => Access.Full
+            case Access.Rowid(e) => Access.Rowid(f(e))
+            case Access.IndexRange(ix, eqs, lo, hi) =>
+                Access.IndexRange(ix, List.map(f, eqs), Option.map(b -> (f(fst(b)), snd(b)), lo), Option.map(b -> (f(fst(b)), snd(b)), hi))
+        };
+        match p {
+            case Plan.Single => Plan.Single
+            case Plan.Scan(r, a) => Plan.Scan(rel(r), acc(a))
+            case Plan.Filter(c, e) => Plan.Filter(mapExprs(c, f), f(e))
+            case Plan.NestedLoop(c, r, k, on, a) => Plan.NestedLoop(mapExprs(c, f), rel(r), k, Option.map(f, on), acc(a))
+            case Plan.Aggregate(c, w, keys, specs) =>
+                Plan.Aggregate(mapExprs(c, f), w, List.map(f, keys),
+                    List.map(sp -> { name = sp#name, arg = Option.map(f, sp#arg), distinct = sp#distinct, separator = Option.map(f, sp#separator) }, specs))
+            case Plan.Sort(c, keys) => Plan.Sort(mapExprs(c, f), List.map(k -> (f(fst(k)), snd(k)), keys))
+            case Plan.Project(c, es) => Plan.Project(mapExprs(c, f), List.map(f, es))
+            case Plan.Distinct(c) => Plan.Distinct(mapExprs(c, f))
+            case Plan.Limit(c, l, o) => Plan.Limit(mapExprs(c, f), Option.map(f, l), Option.map(f, o))
+        }
+
+    ///
+    /// The highest environment slot in `[from, to)` read anywhere in the plan
+    /// (nested subqueries included), relative to `from`; -1 if none.
+    ///
+    pub def envRefMax(p: Plan, lo: Int32, hi: Int32): Int32 = region rc {
+        let best = Ref.fresh(rc, -1);
+        let _ = mapExprs(p, e -> { envRefMaxExpr(e, lo, hi, best); e });
+        Ref.get(best)
+    }
+
+    def envRefMaxExpr(e: BExpr, lo: Int32, hi: Int32, best: Ref[Int32, r]): Unit \ r =
+        let go = x -> envRefMaxExpr(x, lo, hi, best);
+        match e {
+            case BExpr.Env(slot, _) => if (slot >= lo and slot < hi and slot - lo > Ref.get(best)) Ref.put(slot - lo, best) else ()
+            case BExpr.Lit(_) => ()
+            case BExpr.Col(_, _) => ()
+            case BExpr.Unary(_, a) => go(a)
+            case BExpr.Binary(_, a, b) => { go(a); go(b) }
+            case BExpr.Like(_, a, b, esc) => { go(a); go(b); Option.forEach(go, esc) }
+            case BExpr.In(_, a, xs) => { go(a); List.forEach(go, xs) }
+            case BExpr.Between(_, a, l, h) => { go(a); go(l); go(h) }
+            case BExpr.Case(b, ws, els) => { Option.forEach(go, b); List.forEach(w -> { go(fst(w)); go(snd(w)) }, ws); Option.forEach(go, els) }
+            case BExpr.Cast(a, _) => go(a)
+            case BExpr.Call(_, args) => List.forEach(go, args)
+            case BExpr.InSet(_, a, _, _) => go(a)
+            case BExpr.InSub(_, a, sub, _, _) => { go(a); let m = envRefMax(sub, lo, hi); if (m > Ref.get(best)) Ref.put(m, best) else () }
+            case BExpr.ExistsSub(_, sub, _) => { let m = envRefMax(sub, lo, hi); if (m > Ref.get(best)) Ref.put(m, best) else () }
+            case BExpr.ScalarSub(sub, _) => { let m = envRefMax(sub, lo, hi); if (m > Ref.get(best)) Ref.put(m, best) else () }
+        }
+
+    ///
+    /// Returns `true` if the plan reads no enclosing query at all.
+    ///
+    pub def isUncorrelated(p: Plan): Bool = envRefMax(p, 0, Int32.maxValue()) < 0
 
     pub def isConstant(e: BExpr): Bool = maxSlot(e) < 0
 
@@ -425,7 +521,7 @@ pub mod SqlSlop.Plan {
     ///
     /// Expands `*` and binds each result column; returns the expressions and their names.
     ///
-    def bindResultColumns(cols: List[ResultColumn], scope: Scope, aggs: Option[MutList[(String, AggSpec), r]]): (List[BExpr], List[String]) \ {r, Fail} =
+    def bindResultColumns(cols: List[ResultColumn], scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): (List[BExpr], List[String]) \ {r, Fail} =
         let bound = List.flatMap(c -> match c {
             case ResultColumn.AllOf(q) =>
                 let tables = match q {
@@ -435,16 +531,16 @@ pub mod SqlSlop.Plan {
                 if (List.isEmpty(tables)) Fail.fail(SqlError.Runtime(match q { case Some(n) => "no such table: ${n}" case None => "no tables specified" }))
                 else List.flatMap(sc -> Vector.toList(Vector.mapWithIndex((i, col) -> (BExpr.Col(sc#offset + i, snd(col)), fst(col)), sc#columns))
                     |> List.filter(p -> not List.memberOf(String.toLowerCase(snd(p)), sc#hidden)), tables)
-            case ResultColumn.Col(e, Some(a), _) => (bindExpr(e, scope, aggs), a) :: Nil
+            case ResultColumn.Col(e, Some(a), _) => (bindExpr(e, scope, aggs, entries), a) :: Nil
             case ResultColumn.Col(e, None, text) =>
                 let name = match e {
                     case Expr.Column(q, n) => match lookupColumn(q, n, scope) {
-                        case Ok((_, _, declared)) => declared
-                        case Err(_)               => text
+                        case Ok((_, _, declared, _)) => declared
+                        case Err(_)                  => text
                     }
                     case _ => text
                 };
-                (bindExpr(e, scope, aggs), name) :: Nil
+                (bindExpr(e, scope, aggs, entries), name) :: Nil
         }, cols);
         (List.map(fst, bound), List.map(snd, bound))
 
@@ -465,66 +561,67 @@ pub mod SqlSlop.Plan {
     ///
     /// GROUP BY terms: column numbers, aliases of non-aggregate result columns, or expressions.
     ///
-    def bindKey(e: Expr, scope: Scope, aliases: List[(String, BExpr)], projection: List[BExpr]): BExpr \ Fail = match resolveAlias(e, aliases, projection) {
+    def bindKey(e: Expr, scope: Scope, aliases: List[(String, BExpr)], projection: List[BExpr], entries: List[Entry]): BExpr \ Fail = match resolveAlias(e, aliases, projection) {
         case Some(b) => b
-        case None    => bindExpr(e, scope, None)
+        case None    => bindExpr(e, scope, None, entries)
     }
 
     ///
     /// ORDER BY terms: aliases and column numbers take precedence over columns.
     ///
-    def bindOrderKey(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], aliases: List[(String, BExpr)], projection: List[BExpr]): BExpr \ {r, Fail} =
+    def bindOrderKey(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], aliases: List[(String, BExpr)], projection: List[BExpr], entries: List[Entry]): BExpr \ {r, Fail} =
         match resolveAlias(e, aliases, projection) {
             case Some(b) => b
-            case None    => bindWithAliases(e, scope, aggs, aliases, true)
+            case None    => bindWithAliases(e, scope, aggs, aliases, true, entries)
         }
 
     ///
     /// Binds `e`; unqualified names that are not columns may be result aliases
     /// (HAVING). With `aliasFirst`, aliases win over columns (ORDER BY).
     ///
-    def bindWithAliases(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], aliases: List[(String, BExpr)], aliasFirst: Bool): BExpr \ {r, Fail} = match e {
+    def bindWithAliases(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], aliases: List[(String, BExpr)], aliasFirst: Bool, entries: List[Entry]): BExpr \ {r, Fail} = match e {
         case Expr.Column(None, name) =>
             let found = List.find(p -> fst(p) == String.toLowerCase(name), aliases) |> Option.map(snd);
             match (found, lookupColumn(None, name, scope)) {
-                case (Some(a), Ok(_))  => if (aliasFirst) a else bindExpr(e, scope, aggs)
+                case (Some(a), Ok(_))  => if (aliasFirst) a else bindExpr(e, scope, aggs, entries)
                 case (Some(a), Err(_)) => a
-                case (None, _)         => bindExpr(e, scope, aggs)
+                case (None, _)         => bindExpr(e, scope, aggs, entries)
             }
-        case Expr.Unary(op, a)        => BExpr.Unary(op, bindWithAliases(a, scope, aggs, aliases, aliasFirst))
-        case Expr.Binary(op, a, b)    => BExpr.Binary(op, bindWithAliases(a, scope, aggs, aliases, aliasFirst), bindWithAliases(b, scope, aggs, aliases, aliasFirst))
-        case Expr.Like(n, a, p, esc)  => BExpr.Like(n, bindWithAliases(a, scope, aggs, aliases, aliasFirst), bindWithAliases(p, scope, aggs, aliases, aliasFirst), Option.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst), esc))
-        case Expr.In(n, a, xs)        => BExpr.In(n, bindWithAliases(a, scope, aggs, aliases, aliasFirst), List.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst), xs))
-        case Expr.Between(n, a, lo, hi) => BExpr.Between(n, bindWithAliases(a, scope, aggs, aliases, aliasFirst), bindWithAliases(lo, scope, aggs, aliases, aliasFirst), bindWithAliases(hi, scope, aggs, aliases, aliasFirst))
+        case Expr.Unary(op, a)        => BExpr.Unary(op, bindWithAliases(a, scope, aggs, aliases, aliasFirst, entries))
+        case Expr.Binary(op, a, b)    => BExpr.Binary(op, bindWithAliases(a, scope, aggs, aliases, aliasFirst, entries), bindWithAliases(b, scope, aggs, aliases, aliasFirst, entries))
+        case Expr.Like(n, a, p, esc)  => BExpr.Like(n, bindWithAliases(a, scope, aggs, aliases, aliasFirst, entries), bindWithAliases(p, scope, aggs, aliases, aliasFirst, entries), Option.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst, entries), esc))
+        case Expr.In(n, a, xs)        => BExpr.In(n, bindWithAliases(a, scope, aggs, aliases, aliasFirst, entries), List.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst, entries), xs))
+        case Expr.Between(n, a, lo, hi) => BExpr.Between(n, bindWithAliases(a, scope, aggs, aliases, aliasFirst, entries), bindWithAliases(lo, scope, aggs, aliases, aliasFirst, entries), bindWithAliases(hi, scope, aggs, aliases, aliasFirst, entries))
         case Expr.Case(base, whens, els) =>
-            BExpr.Case(Option.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst), base),
-                List.map(w -> (bindWithAliases(fst(w), scope, aggs, aliases, aliasFirst), bindWithAliases(snd(w), scope, aggs, aliases, aliasFirst)), whens),
-                Option.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst), els))
-        case Expr.Cast(a, t)          => BExpr.Cast(bindWithAliases(a, scope, aggs, aliases, aliasFirst), Schema.affinityOf(Some(t)))
-        case _                        => bindExpr(e, scope, aggs)
+            BExpr.Case(Option.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst, entries), base),
+                List.map(w -> (bindWithAliases(fst(w), scope, aggs, aliases, aliasFirst, entries), bindWithAliases(snd(w), scope, aggs, aliases, aliasFirst, entries)), whens),
+                Option.map(x -> bindWithAliases(x, scope, aggs, aliases, aliasFirst, entries), els))
+        case Expr.Cast(a, t)          => BExpr.Cast(bindWithAliases(a, scope, aggs, aliases, aliasFirst, entries), Schema.affinityOf(Some(t)))
+        case _                        => bindExpr(e, scope, aggs, entries)
     }
 
     ///
     /// Binds an expression. Aggregate calls are allowed only when `aggs` is
     /// given; each becomes a slot after the input row.
     ///
-    pub def bindExpr(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]]): BExpr \ {r, Fail} = match e {
+    pub def bindExpr(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ {r, Fail} = match e {
         case Expr.Lit(v)              => BExpr.Lit(v)
         case Expr.Column(q, name)     => match lookupColumn(q, name, scope) {
-            case Ok((slot, aff, _)) => BExpr.Col(slot, aff)
-            case Err(msg)           => Fail.fail(SqlError.Runtime(msg))
+            case Ok((slot, aff, _, false)) => BExpr.Col(slot, aff)
+            case Ok((slot, aff, _, true))  => BExpr.Env(slot, aff)
+            case Err(msg)                  => Fail.fail(SqlError.Runtime(msg))
         }
         case Expr.Star(_)             => Fail.fail(SqlError.Runtime("* is only allowed as a result column or in count(*)"))
-        case Expr.Unary(op, a)        => BExpr.Unary(op, bindExpr(a, scope, aggs))
-        case Expr.Binary(op, a, b)    => BExpr.Binary(op, bindExpr(a, scope, aggs), bindExpr(b, scope, aggs))
-        case Expr.Like(n, a, p, esc)  => BExpr.Like(n, bindExpr(a, scope, aggs), bindExpr(p, scope, aggs), Option.map(x -> bindExpr(x, scope, aggs), esc))
-        case Expr.In(n, a, xs)        => BExpr.In(n, bindExpr(a, scope, aggs), List.map(x -> bindExpr(x, scope, aggs), xs))
-        case Expr.Between(n, a, lo, hi) => BExpr.Between(n, bindExpr(a, scope, aggs), bindExpr(lo, scope, aggs), bindExpr(hi, scope, aggs))
+        case Expr.Unary(op, a)        => BExpr.Unary(op, bindExpr(a, scope, aggs, entries))
+        case Expr.Binary(op, a, b)    => BExpr.Binary(op, bindExpr(a, scope, aggs, entries), bindExpr(b, scope, aggs, entries))
+        case Expr.Like(n, a, p, esc)  => BExpr.Like(n, bindExpr(a, scope, aggs, entries), bindExpr(p, scope, aggs, entries), Option.map(x -> bindExpr(x, scope, aggs, entries), esc))
+        case Expr.In(n, a, xs)        => BExpr.In(n, bindExpr(a, scope, aggs, entries), List.map(x -> bindExpr(x, scope, aggs, entries), xs))
+        case Expr.Between(n, a, lo, hi) => BExpr.Between(n, bindExpr(a, scope, aggs, entries), bindExpr(lo, scope, aggs, entries), bindExpr(hi, scope, aggs, entries))
         case Expr.Case(base, whens, els) =>
-            BExpr.Case(Option.map(x -> bindExpr(x, scope, aggs), base),
-                List.map(w -> (bindExpr(fst(w), scope, aggs), bindExpr(snd(w), scope, aggs)), whens),
-                Option.map(x -> bindExpr(x, scope, aggs), els))
-        case Expr.Cast(a, t)          => BExpr.Cast(bindExpr(a, scope, aggs), Schema.affinityOf(Some(t)))
+            BExpr.Case(Option.map(x -> bindExpr(x, scope, aggs, entries), base),
+                List.map(w -> (bindExpr(fst(w), scope, aggs, entries), bindExpr(snd(w), scope, aggs, entries)), whens),
+                Option.map(x -> bindExpr(x, scope, aggs, entries), els))
+        case Expr.Cast(a, t)          => BExpr.Cast(bindExpr(a, scope, aggs, entries), Schema.affinityOf(Some(t)))
         case Expr.Call(f, distinct, args) =>
             let lower = String.toLowerCase(f);
             if (Ast.isAggregateCall(f, args)) match aggs {
@@ -539,8 +636,8 @@ pub mod SqlSlop.Plan {
                             let spec = match (lower, args) {
                                 case ("count", Expr.Star(_) :: Nil) => { name = lower, arg = None, distinct = distinct, separator = None }
                                 case ("group_concat", a :: sep :: Nil) =>
-                                    { name = lower, arg = Some(bindExpr(a, scope, None)), distinct = distinct, separator = Some(bindExpr(sep, scope, None)) }
-                                case (_, a :: Nil) => { name = lower, arg = Some(bindExpr(a, scope, None)), distinct = distinct, separator = None }
+                                    { name = lower, arg = Some(bindExpr(a, scope, None, entries)), distinct = distinct, separator = Some(bindExpr(sep, scope, None, entries)) }
+                                case (_, a :: Nil) => { name = lower, arg = Some(bindExpr(a, scope, None, entries)), distinct = distinct, separator = None }
                                 case _ => Fail.fail(SqlError.Runtime("wrong number of arguments to function ${f}()"))
                             };
                             MutList.push((key, spec), list);
@@ -549,24 +646,71 @@ pub mod SqlSlop.Plan {
                     BExpr.Col(scope#width + index, Affinity.BlobAffinity)
             }
             else if (distinct) Fail.fail(SqlError.Runtime("DISTINCT is not allowed in ${f}()"))
-            else BExpr.Call(lower, List.map(x -> bindExpr(x, scope, aggs), args))
+            else BExpr.Call(lower, List.map(x -> bindExpr(x, scope, aggs, entries), args))
+        case Expr.InSelect(neg, a, q) =>
+            let sub = subquery(q, scope, entries);
+            if (Vector.length(sub#columns) != 1) Fail.fail(SqlError.Runtime("sub-select returns ${Vector.length(sub#columns)} columns - expected 1"))
+            else BExpr.InSub(neg, bindExpr(a, scope, aggs, entries), sub#plan, Vector.get(0, sub#affinities), envRefMax(sub#plan, scope#envWidth, scope#envWidth + scope#width))
+        case Expr.Exists(neg, q) =>
+            let sub = subquery(q, scope, entries);
+            BExpr.ExistsSub(neg, sub#plan, envRefMax(sub#plan, scope#envWidth, scope#envWidth + scope#width))
+        case Expr.Scalar(q) =>
+            let sub = subquery(q, scope, entries);
+            if (Vector.length(sub#columns) != 1) Fail.fail(SqlError.Runtime("sub-select returns ${Vector.length(sub#columns)} columns - expected 1"))
+            else BExpr.ScalarSub(sub#plan, envRefMax(sub#plan, scope#envWidth, scope#envWidth + scope#width))
     }
+
+    ///
+    /// Plans a subquery nested in `scope`: the current query becomes the
+    /// innermost enclosing level, its row appended to the environment.
+    ///
+    def subquery(q: Select, scope: Scope, entries: List[Entry]): Query \ Fail =
+        planIn(q, entries, List.append(scope#outers, ({ tables = scope#tables, base = scope#envWidth }) :: Nil), scope#envWidth + scope#width)
 
     def isRowidName(name: String): Bool =
         let lower = String.toLowerCase(name);
         lower == "rowid" or lower == "_rowid_" or lower == "oid"
 
+    ///
+    /// A qualifier names a FROM item by its alias when it has one, else by
+    /// its table or view name (an unaliased subquery cannot be qualified).
+    ///
     def matchesTable(name: String, sc: TableScope): Bool =
         let lower = String.toLowerCase(name);
-        (not String.isEmpty(sc#tableName) and String.toLowerCase(sc#tableName) == lower) or Option.exists(a -> String.toLowerCase(a) == lower, sc#asName)
+        match sc#asName {
+            case Some(a) => String.toLowerCase(a) == lower
+            case None    => not String.isEmpty(sc#tableName) and String.toLowerCase(sc#tableName) == lower
+        }
 
     ///
-    /// Finds `q.name` among the tables in scope: slot, affinity and declared name.
+    /// Finds `q.name` among the tables in scope, then in the enclosing
+    /// queries from the innermost out: slot, affinity, declared name, and
+    /// whether the slot is in the environment row rather than the current row.
     ///
-    def lookupColumn(q: Option[String], name: String, scope: Scope): Result[String, (Int32, Affinity, String)] =
+    def lookupColumn(q: Option[String], name: String, scope: Scope): Result[String, (Int32, Affinity, String, Bool)] =
+        let full = match q { case Some(t) => "${t}.${name}" case None => name };
+        match lookupIn(q, name, scope#tables) {
+            case Ok(Some((slot, aff, declared))) => Ok((slot, aff, declared, false))
+            case Err(msg) => Err(msg)
+            case Ok(None) =>
+                let found = List.findMap(level -> match lookupIn(q, name, level#tables) {
+                    case Ok(Some((slot, aff, declared))) => Some(Ok((level#base + slot, aff, declared, true)))
+                    case Err(msg) => Some(Err(msg))
+                    case Ok(None) => None
+                }, List.reverse(scope#outers));
+                match found {
+                    case Some(r) => r
+                    case None    => Err("no such column: ${full}")
+                }
+        }
+
+    ///
+    /// Looks `q.name` up in one level's tables: `Ok(None)` if absent, `Err` if ambiguous.
+    ///
+    def lookupIn(q: Option[String], name: String, tables: List[TableScope]): Result[String, Option[(Int32, Affinity, String)]] =
         let candidates = match q {
-            case None => scope#tables
-            case Some(t) => List.filter(sc -> matchesTable(t, sc), scope#tables)
+            case None => tables
+            case Some(t) => List.filter(sc -> matchesTable(t, sc), tables)
         };
         let full = match q { case Some(t) => "${t}.${name}" case None => name };
         let hits = List.filterMap(sc -> match columnSlot(name, sc) {
@@ -582,8 +726,8 @@ pub mod SqlSlop.Plan {
             }
         }, candidates);
         match hits {
-            case Nil      => if (Option.isEmpty(q) or not List.isEmpty(candidates)) Err("no such column: ${full}") else Err("no such column: ${full}")
-            case h :: Nil => Ok(h)
+            case Nil      => Ok(None)
+            case h :: Nil => Ok(Some(h))
             case _        => Err("ambiguous column name: ${full}")
         }
 

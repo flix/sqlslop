@@ -97,6 +97,18 @@ def parserJoins(): Unit \ Assert =
     Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from a join b on a.id = b.id using (id)")))
 
 @Test
+def parserSubqueryExpressions(): Unit \ Assert =
+    Assert.assertEq(expected = "(a IN (SELECT x FROM t))", expr("a in (select x from t)"));
+    Assert.assertEq(expected = "(a NOT IN (SELECT x FROM t WHERE (y = 1)))", expr("a not in (select x from t where y = 1)"));
+    Assert.assertEq(expected = "EXISTS (SELECT 1)", expr("exists (select 1)"));
+    Assert.assertEq(expected = "NOT EXISTS (SELECT 1)", expr("not exists (select 1)"));
+    Assert.assertEq(expected = "(NOT EXISTS (SELECT 1))", expr("not (exists (select 1))"));
+    Assert.assertEq(expected = "((SELECT 1) + 1)", expr("(select 1) + 1"));
+    Assert.assertEq(expected = "(x = (SELECT max(y) FROM t))", expr("x = (select max(y) from t)"));
+    Assert.assertEq(expected = "SELECT (SELECT 1) AS one FROM t WHERE EXISTS (SELECT 1 FROM u WHERE (u.id = t.id))",
+        stmt("select (select 1) as one from t where exists (select 1 from u where u.id = t.id)"))
+
+@Test
 def parserDerivedTablesAndViews(): Unit \ Assert =
     Assert.assertEq(expected = "SELECT d.x FROM (SELECT 1 AS x) AS d", stmt("select d.x from (select 1 as x) d"));
     Assert.assertEq(expected = "SELECT * FROM (SELECT * FROM t WHERE (a = 1)) JOIN (SELECT b FROM u) AS v ON (v.b = a)",

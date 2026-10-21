@@ -57,32 +57,70 @@ pub mod SqlSlop.Exec {
     ///
     /// Runs a planned query and collects its rows.
     ///
-    pub def runQuery(q: Query): List[Row] \ {Pager, Fail} = Emit.collect(() -> execute(q#plan))
+    pub def runQuery(q: Query): List[Row] \ {Pager, Fail} =
+        let prepared = prepare(q#plan);
+        Emit.collect(() -> execute(prepared, Vector#{}))
+
+    ///
+    /// Evaluates every uncorrelated subquery once and replaces it by its
+    /// value: `IN (SELECT …)` becomes a value set, `EXISTS` a 0/1 literal and
+    /// a scalar subquery its value. Correlated subqueries stay and run per row.
+    ///
+    pub def prepare(p: Plan): Plan \ {Pager, Fail} = Plan.mapExprs(p, prepareExpr)
+
+    def prepareExpr(e: BExpr): BExpr \ {Pager, Fail} =
+        let go = prepareExpr;
+        match e {
+            case BExpr.InSub(neg, a, sub, aff, r) =>
+                if (Plan.isUncorrelated(sub)) BExpr.InSet(neg, go(a), aff, List.map(row -> Vector.get(0, row), Emit.collect(() -> execute(prepare(sub), Vector#{}))))
+                else BExpr.InSub(neg, go(a), prepare(sub), aff, r)
+            case BExpr.ExistsSub(neg, sub, r) =>
+                if (Plan.isUncorrelated(sub)) BExpr.Lit(Eval.ofBool(not List.isEmpty(Emit.collect(() -> execute(prepare(sub), Vector#{}))) != neg))
+                else BExpr.ExistsSub(neg, prepare(sub), r)
+            case BExpr.ScalarSub(sub, r) =>
+                if (Plan.isUncorrelated(sub)) BExpr.Lit(firstValue(Emit.collect(() -> execute(prepare(sub), Vector#{}))))
+                else BExpr.ScalarSub(prepare(sub), r)
+            case BExpr.Unary(op, a) => BExpr.Unary(op, go(a))
+            case BExpr.Binary(op, a, b) => BExpr.Binary(op, go(a), go(b))
+            case BExpr.Like(n, a, b, esc) => BExpr.Like(n, go(a), go(b), Option.map(go, esc))
+            case BExpr.In(n, a, xs) => BExpr.In(n, go(a), List.map(go, xs))
+            case BExpr.Between(n, a, l, h) => BExpr.Between(n, go(a), go(l), go(h))
+            case BExpr.Case(b, ws, els) => BExpr.Case(Option.map(go, b), List.map(w -> (go(fst(w)), go(snd(w))), ws), Option.map(go, els))
+            case BExpr.Cast(a, aff) => BExpr.Cast(go(a), aff)
+            case BExpr.Call(f, args) => BExpr.Call(f, List.map(go, args))
+            case BExpr.InSet(n, a, aff, vs) => BExpr.InSet(n, go(a), aff, vs)
+            case other => other
+        }
+
+    def firstValue(rows: List[Row]): Value = match rows {
+        case row :: _ => if (Vector.length(row) > 0) Vector.get(0, row) else Value.Null
+        case Nil      => Value.Null
+    }
 
     ///
     /// Runs a plan, emitting each output row. Each operator lives in its own
     /// function: the JVM limits method size and every `run … with handler`
     /// expands to a lot of bytecode.
     ///
-    pub def execute(p: Plan): Unit \ {Emit[Row], Pager, Fail} = match p {
+    pub def execute(p: Plan, env: Row): Unit \ {Emit[Row], Pager, Fail} = match p {
         case Plan.Single                                   => Emit.emit(Vector#{})
-        case Plan.Scan(rel, access)                        => accessRows(rel, access, Vector#{}, row -> Emit.emit(row))
-        case Plan.Filter(child, pred)                      => execFilter(child, pred)
-        case Plan.NestedLoop(left, rel, kind, on, Access.Full) => execNestedLoopFull(left, rel, kind, on)
-        case Plan.NestedLoop(left, rel, kind, on, access)  => execNestedLoopKeyed(left, rel, kind, on, access)
-        case Plan.Aggregate(child, width, keys, specs)     => execAggregate(child, width, keys, specs)
-        case Plan.Sort(child, keys)                        => execSort(child, keys)
-        case Plan.Project(child, exprs)                    => execProject(child, exprs)
-        case Plan.Distinct(child)                          => execDistinct(child)
-        case Plan.Limit(child, limit, offset)              => execLimit(child, limit, offset)
+        case Plan.Scan(rel, access)                        => accessRows(rel, access, Vector#{}, env, row -> Emit.emit(row))
+        case Plan.Filter(child, pred)                      => execFilter(child, pred, env)
+        case Plan.NestedLoop(left, rel, kind, on, Access.Full) => execNestedLoopFull(left, rel, kind, on, env)
+        case Plan.NestedLoop(left, rel, kind, on, access)  => execNestedLoopKeyed(left, rel, kind, on, access, env)
+        case Plan.Aggregate(child, width, keys, specs)     => execAggregate(child, width, keys, specs, env)
+        case Plan.Sort(child, keys)                        => execSort(child, keys, env)
+        case Plan.Project(child, exprs)                    => execProject(child, exprs, env)
+        case Plan.Distinct(child)                          => execDistinct(child, env)
+        case Plan.Limit(child, limit, offset)              => execLimit(child, limit, offset, env)
     }
 
-    def execFilter(child: Plan, pred: BExpr): Unit \ {Emit[Row], Pager, Fail} =
+    def execFilter(child: Plan, pred: BExpr, env: Row): Unit \ {Emit[Row], Pager, Fail} =
         run {
-            execute(child)
+            execute(child, env)
         } with handler Emit {
             def emit(row, k) = {
-                if (Eval.truth(eval(pred, row)) == Some(true)) Emit.emit(row) else ();
+                if (Eval.truth(eval(pred, row, env)) == Some(true)) Emit.emit(row) else ();
                 k()
             }
         }
@@ -91,18 +129,18 @@ pub mod SqlSlop.Exec {
     /// A join whose right side has no usable key: the right relation is
     /// materialised once and every left row is matched against it.
     ///
-    def execNestedLoopFull(left: Plan, rel: Relation, kind: JoinKind, on: Option[BExpr]): Unit \ {Emit[Row], Pager, Fail} = region rc {
+    def execNestedLoopFull(left: Plan, rel: Relation, kind: JoinKind, on: Option[BExpr], env: Row): Unit \ {Emit[Row], Pager, Fail} = region rc {
         let buf = MutList.empty(rc);
-        accessRows(rel, Access.Full, Vector#{}, row -> MutList.push(row, buf));
+        accessRows(rel, Access.Full, Vector#{}, env, row -> MutList.push(row, buf));
         let right = MutList.toVector(buf);
         let nulls = Vector.init(_ -> Value.Null, relationWidth(rel));
         run {
-            execute(left)
+            execute(left, env)
         } with handler Emit {
             def emit(lrow, k) = {
                 let any = Vector.foldLeft((acc, rrow) -> {
                     let row = Vector.append(lrow, rrow);
-                    if (onHolds(on, row)) { Emit.emit(row); true } else acc
+                    if (onHolds(on, row, env)) { Emit.emit(row); true } else acc
                 }, false, right);
                 if (not any and kind == JoinKind.Left) Emit.emit(Vector.append(lrow, nulls)) else ();
                 k()
@@ -113,23 +151,23 @@ pub mod SqlSlop.Exec {
     ///
     /// A join whose right side is reached through a key computed from each left row.
     ///
-    def execNestedLoopKeyed(left: Plan, rel: Relation, kind: JoinKind, on: Option[BExpr], access: Access): Unit \ {Emit[Row], Pager, Fail} =
+    def execNestedLoopKeyed(left: Plan, rel: Relation, kind: JoinKind, on: Option[BExpr], access: Access, env: Row): Unit \ {Emit[Row], Pager, Fail} =
         let nulls = Vector.init(_ -> Value.Null, relationWidth(rel));
         run {
-            execute(left)
+            execute(left, env)
         } with handler Emit {
             def emit(lrow, k) = region rc {
                 let any = Ref.fresh(rc, false);
-                accessRows(rel, access, lrow, rrow -> {
+                accessRows(rel, access, lrow, env, rrow -> {
                     let row = Vector.append(lrow, rrow);
-                    if (onHolds(on, row)) { Ref.put(true, any); Emit.emit(row) } else ()
+                    if (onHolds(on, row, env)) { Ref.put(true, any); Emit.emit(row) } else ()
                 });
                 if (not Ref.get(any) and kind == JoinKind.Left) Emit.emit(Vector.append(lrow, nulls)) else ();
                 k()
             }
         }
 
-    def execAggregate(child: Plan, width: Int32, keys: List[BExpr], specs: List[AggSpec]): Unit \ {Emit[Row], Pager, Fail} = region rc {
+    def execAggregate(child: Plan, width: Int32, keys: List[BExpr], specs: List[AggSpec], env: Row): Unit \ {Emit[Row], Pager, Fail} = region rc {
         let groups = MutMap.empty(rc);
         // bare columns come from the first row of the group, or from the
         // row of the extreme when there is exactly one min()/max()
@@ -138,15 +176,15 @@ pub mod SqlSlop.Exec {
             case _ => None
         };
         run {
-            execute(child)
+            execute(child, env)
         } with handler Emit {
             def emit(row, k) = {
-                let key = List.toVector(List.map(e -> Eval.normalizeKey(eval(e, row)), keys));
+                let key = List.toVector(List.map(e -> Eval.normalizeKey(eval(e, row, env)), keys));
                 let (rep, accs) = match MutMap.get(key, groups) {
                     case Some(g) => g
                     case None    => (row, List.map(initial, specs) |> List.toVector)
                 };
-                let stepped = Vector.mapWithIndex((i, pair) -> step(Option.getWithDefault(countStar(), List.nth(i, specs)), pair, row), accs);
+                let stepped = Vector.mapWithIndex((i, pair) -> step(Option.getWithDefault(countStar(), List.nth(i, specs)), pair, row, env), accs);
                 let rep1 = match extreme {
                     case Some(i) if snd(Vector.get(i, stepped)) => row
                     case _ => rep
@@ -162,31 +200,39 @@ pub mod SqlSlop.Exec {
             MutMap.forEach((_, g) -> Emit.emit(Vector.append(fst(g), finals(snd(g)))), groups)
     }
 
-    def execSort(child: Plan, keys: List[(BExpr, Bool)]): Unit \ {Emit[Row], Pager, Fail} = region rc {
+    ///
+    /// Sorts by precomputed key values: evaluating keys (which may run
+    /// subqueries) happens while buffering, so the comparator stays pure.
+    ///
+    def execSort(child: Plan, keys: List[(BExpr, Bool)], env: Row): Unit \ {Emit[Row], Pager, Fail} = region rc {
         let buf = MutList.empty(rc);
         run {
-            execute(child)
-        } with handler Emit {
-            def emit(row, k) = { MutList.push(row, buf); k() }
-        };
-        MutList.sortWith((a, b) -> compareRows(keys, a, b), buf);
-        MutList.forEach(row -> Emit.emit(row), buf)
-    }
-
-    def execProject(child: Plan, exprs: List[BExpr]): Unit \ {Emit[Row], Pager, Fail} =
-        run {
-            execute(child)
+            execute(child, env)
         } with handler Emit {
             def emit(row, k) = {
-                Emit.emit(List.toVector(List.map(e -> eval(e, row), exprs)));
+                MutList.push((List.map(key -> eval(fst(key), row, env), keys), row), buf);
+                k()
+            }
+        };
+        let flags = List.map(snd, keys);
+        MutList.sortWith((a, b) -> compareKeys(flags, fst(a), fst(b)), buf);
+        MutList.forEach(pair -> Emit.emit(snd(pair)), buf)
+    }
+
+    def execProject(child: Plan, exprs: List[BExpr], env: Row): Unit \ {Emit[Row], Pager, Fail} =
+        run {
+            execute(child, env)
+        } with handler Emit {
+            def emit(row, k) = {
+                Emit.emit(List.toVector(List.map(e -> eval(e, row, env), exprs)));
                 k()
             }
         }
 
-    def execDistinct(child: Plan): Unit \ {Emit[Row], Pager, Fail} = region rc {
+    def execDistinct(child: Plan, env: Row): Unit \ {Emit[Row], Pager, Fail} = region rc {
         let seen = MutSet.empty(rc);
         run {
-            execute(child)
+            execute(child, env)
         } with handler Emit {
             def emit(row, k) = {
                 let key = Vector.map(Eval.normalizeKey, row);
@@ -196,17 +242,17 @@ pub mod SqlSlop.Exec {
         }
     }
 
-    def execLimit(child: Plan, limit: Option[BExpr], offset: Option[BExpr]): Unit \ {Emit[Row], Pager, Fail} = region rc {
+    def execLimit(child: Plan, limit: Option[BExpr], offset: Option[BExpr], env: Row): Unit \ {Emit[Row], Pager, Fail} = region rc {
         let max = match limit {
             case None => -1i64
-            case Some(e) => match Eval.castInt(eval(e, Vector#{})) {
+            case Some(e) => match Eval.castInt(eval(e, Vector#{}, env)) {
                 case Some(n) => if (n < 0i64) -1i64 else n
                 case None    => Fail.fail(SqlError.Runtime("LIMIT must be an integer"))
             }
         };
         let skip = match offset {
             case None => 0i64
-            case Some(e) => match Eval.castInt(eval(e, Vector#{})) {
+            case Some(e) => match Eval.castInt(eval(e, Vector#{}, env)) {
                 case Some(n) => Int64.max(0i64, n)
                 case None    => Fail.fail(SqlError.Runtime("OFFSET must be an integer"))
             }
@@ -214,7 +260,7 @@ pub mod SqlSlop.Exec {
         let seen = Ref.fresh(rc, 0i64);
         let sent = Ref.fresh(rc, 0i64);
         run {
-            execute(child)
+            execute(child, env)
         } with handler Emit {
             def emit(row, k) = {
                 let i = Ref.get(seen);
@@ -240,21 +286,21 @@ pub mod SqlSlop.Exec {
     /// expressions are evaluated over `outer`. A derived relation runs its
     /// plan; its rows carry no rowid.
     ///
-    def accessRows(rel: Relation, access: Access, outer: Row, f: Row -> Unit \ ef): Unit \ {ef, Pager, Fail} = match (rel, access) {
+    def accessRows(rel: Relation, access: Access, outer: Row, env: Row, f: Row -> Unit \ ef): Unit \ {ef, Pager, Fail} = match (rel, access) {
         case (Relation.Derived(sub, _), _) =>
             run {
-                execute(sub)
+                execute(sub, env)
             } with handler Emit {
                 def emit(row, k) = { f(row); k() }
             }
         case (Relation.Base(t), Access.Full) => BTree.forEachRow(t#rootPage, r -> f(toRow(t, fst(r), snd(r))))
-        case (Relation.Base(t), Access.Rowid(key)) => match seekRow(t, eval(key, outer)) {
+        case (Relation.Base(t), Access.Rowid(key)) => match seekRow(t, eval(key, outer, env)) {
             case Some(row) => f(row)
             case None      => ()
         }
         case (Relation.Base(t), Access.IndexRange(ix, eqs, lo, hi)) =>
             let affinities = Vector.toList(Vector.map(c -> Option.map(i -> (Vector.get(i, t#columns))#affinity, Schema.columnIndex(fst(c), t)) |> Option.getWithDefault(Affinity.BlobAffinity), ix#columns));
-            let keyed = (i, e) -> Eval.applyAffinity(Option.getWithDefault(Affinity.BlobAffinity, List.nth(i, affinities)), eval(e, outer));
+            let keyed = (i, e) -> Eval.applyAffinity(Option.getWithDefault(Affinity.BlobAffinity, List.nth(i, affinities)), eval(e, outer, env));
             let eqValues = List.mapWithIndex(keyed, eqs);
             // an equality with NULL matches nothing
             if (List.exists(v -> v == Value.Null, eqValues)) ()
@@ -290,9 +336,9 @@ pub mod SqlSlop.Exec {
         };
         loop(0, key)
 
-    def onHolds(on: Option[BExpr], row: Row): Bool \ Fail = match on {
+    def onHolds(on: Option[BExpr], row: Row, env: Row): Bool \ {Pager, Fail} = match on {
         case None    => true
-        case Some(e) => Eval.truth(eval(e, row)) == Some(true)
+        case Some(e) => Eval.truth(eval(e, row, env)) == Some(true)
     }
 
     ///
@@ -342,12 +388,12 @@ pub mod SqlSlop.Exec {
     /// Feeds one input row to an accumulator. Returns the new state, the
     /// DISTINCT set, and whether a min/max changed its extreme.
     ///
-    def step(spec: AggSpec, state: (Acc, Set[Value]), row: Row): ((Acc, Set[Value]), Bool) \ Fail =
+    def step(spec: AggSpec, state: (Acc, Set[Value]), row: Row, env: Row): ((Acc, Set[Value]), Bool) \ {Pager, Fail} =
         let (acc, seen) = state;
         match spec#arg {
             case None => ((Acc.Count(count(acc) + 1i64), seen), false)
             case Some(argE) =>
-                let v = eval(argE, row);
+                let v = eval(argE, row, env);
                 if (v == Value.Null) (state, false)
                 else {
                     let key = Eval.normalizeKey(v);
@@ -365,7 +411,7 @@ pub mod SqlSlop.Exec {
                             case Acc.Concat(cur) =>
                                 let text = Option.getWithDefault("", Eval.toText(v));
                                 let sep = match spec#separator {
-                                    case Some(e) => Option.getWithDefault("", Eval.toText(eval(e, row)))
+                                    case Some(e) => Option.getWithDefault("", Eval.toText(eval(e, row, env)))
                                     case None    => ","
                                 };
                                 (Acc.Concat(Some(match cur { case Some(s) => s + sep + text case None => text })), false)
@@ -413,53 +459,67 @@ pub mod SqlSlop.Exec {
 
     // ---- expressions ---------------------------------------------------
 
-    def compareRows(keys: List[(BExpr, Bool)], a: Row, b: Row): Comparison = match keys {
-        case Nil => Comparison.EqualTo
-        case (e, asc) :: rest =>
-            let c = Eval.compare(evalPure(e, a), evalPure(e, b));
+    def compareKeys(flags: List[Bool], a: List[Value], b: List[Value]): Comparison = match (flags, a, b) {
+        case (asc :: rest, x :: xs, y :: ys) =>
+            let c = Eval.compare(x, y);
             let c1 = if (asc) c else Eval.flip(c);
-            if (c1 == Comparison.EqualTo) compareRows(rest, a, b) else c1
+            if (c1 == Comparison.EqualTo) compareKeys(rest, xs, ys) else c1
+        case _ => Comparison.EqualTo
     }
 
     ///
-    /// Evaluation inside the sort comparator cannot fail; unknown functions
-    /// were rejected at bind time, so an error here yields NULL.
+    /// Evaluates a bound expression against a row and the environment row
+    /// of the enclosing queries. The bigger cases live in their own
+    /// functions to keep each JVM method small.
     ///
-    def evalPure(e: BExpr, row: Row): Value = match Fail.toResult(() -> eval(e, row)) {
-        case Ok(v)  => v
-        case Err(_) => Value.Null
-    }
-
-    ///
-    /// Evaluates a bound expression against a row.
-    ///
-    pub def eval(e: BExpr, row: Row): Value \ Fail = match e {
+    pub def eval(e: BExpr, row: Row, env: Row): Value \ {Pager, Fail} = match e {
         case BExpr.Lit(v)      => v
         case BExpr.Col(i, _)   => if (i < Vector.length(row)) Vector.get(i, row) else Value.Null
+        case BExpr.Env(i, _)   => if (i < Vector.length(env)) Vector.get(i, env) else Value.Null
         case BExpr.Unary(op, a) => match op {
-            case UnOp.Neg => Eval.negate(eval(a, row))
-            case UnOp.Pos => eval(a, row)
-            case UnOp.Not => Eval.ofTruth(Option.map(b -> not b, Eval.truth(eval(a, row))))
+            case UnOp.Neg => Eval.negate(eval(a, row, env))
+            case UnOp.Pos => eval(a, row, env)
+            case UnOp.Not => Eval.ofTruth(Option.map(b -> not b, Eval.truth(eval(a, row, env))))
         }
-        case BExpr.Binary(BinOp.And, a, b) => match Eval.truth(eval(a, row)) {
+        case BExpr.Binary(op, a, b)        => evalBinary(op, a, b, row, env)
+        case BExpr.Like(neg, a, p, esc)    => evalLike(neg, a, p, esc, row, env)
+        case BExpr.In(neg, a, xs)          => evalIn(neg, a, xs, row, env)
+        case BExpr.Between(neg, a, lo, hi) => evalBetween(neg, a, lo, hi, row, env)
+        case BExpr.Case(base, whens, els)  => evalCase(base, whens, els, row, env)
+        case BExpr.Cast(a, aff)            => Eval.cast(aff, eval(a, row, env))
+        case BExpr.Call(f, args)           => Eval.callFunction(f, List.map(x -> eval(x, row, env), args))
+        case BExpr.InSet(neg, a, aff, values) => inValues(neg, exprAffinity(a), a, row, env, Some(aff), values)
+        case BExpr.InSub(neg, a, sub, aff, _) => inValues(neg, exprAffinity(a), a, row, env, Some(aff), List.map(r -> Vector.get(0, r), subRows(sub, row, env)))
+        case BExpr.ExistsSub(neg, sub, _)  => Eval.ofBool(not List.isEmpty(subRows(sub, row, env)) != neg)
+        case BExpr.ScalarSub(sub, _)       => firstValue(subRows(sub, row, env))
+    }
+
+    ///
+    /// Runs a subquery with the current row appended to the environment.
+    ///
+    def subRows(sub: Plan, row: Row, env: Row): List[Row] \ {Pager, Fail} =
+        Emit.collect(() -> execute(sub, Vector.append(env, row)))
+
+    def evalBinary(op: BinOp, a: BExpr, b: BExpr, row: Row, env: Row): Value \ {Pager, Fail} = match op {
+        case BinOp.And => match Eval.truth(eval(a, row, env)) {
             case Some(false) => Eval.ofBool(false)
-            case l => match Eval.truth(eval(b, row)) {
+            case l => match Eval.truth(eval(b, row, env)) {
                 case Some(false) => Eval.ofBool(false)
                 case Some(true)  => Eval.ofTruth(l)
                 case None        => Value.Null
             }
         }
-        case BExpr.Binary(BinOp.Or, a, b) => match Eval.truth(eval(a, row)) {
+        case BinOp.Or => match Eval.truth(eval(a, row, env)) {
             case Some(true) => Eval.ofBool(true)
-            case l => match Eval.truth(eval(b, row)) {
+            case l => match Eval.truth(eval(b, row, env)) {
                 case Some(true)  => Eval.ofBool(true)
                 case Some(false) => Eval.ofTruth(l)
                 case None        => Value.Null
             }
         }
-        case BExpr.Binary(op, a, b) =>
-            let x = eval(a, row);
-            let y = eval(b, row);
+        case _ =>
+            let x = eval(a, row, env);
+            let y = eval(b, row, env);
             match op {
                 case BinOp.Concat => Eval.concat(x, y)
                 case BinOp.Add    => Eval.add(x, y)
@@ -471,61 +531,84 @@ pub mod SqlSlop.Exec {
                 case BinOp.IsNot  => Eval.ofBool(Eval.compare(x, y) != Comparison.EqualTo)
                 case _            => compareOp(op, a, b, x, y)
             }
-        case BExpr.Like(neg, a, p, esc) =>
-            let subject = eval(a, row);
-            let pattern = eval(p, row);
-            let escape = match esc {
-                case None => None
-                case Some(x) => match Eval.toText(eval(x, row)) {
-                    case Some(s) if String.length(s) == 1 => Some(String.charAt(0, s))
-                    case _ => Fail.fail(SqlError.Runtime("ESCAPE expression must be a single character"))
-                }
-            };
-            match (Eval.toText(subject), Eval.toText(pattern)) {
-                case (Some(s), Some(pt)) => Eval.ofBool(Eval.like(pt, s, escape) != neg)
-                case _ => Value.Null
-            }
-        case BExpr.In(neg, a, xs) =>
-            let x = eval(a, row);
-            if (x == Value.Null) Value.Null
-            else {
-                def loop(rest, sawNull) = match rest {
-                    case Nil => if (sawNull) Value.Null else Eval.ofBool(neg)
-                    case c :: more =>
-                        let y = eval(c, row);
-                        if (y == Value.Null) loop(more, true)
-                        else if (Eval.compare(coerce(a, c, x), coerce(c, a, y)) == Comparison.EqualTo) Eval.ofBool(not neg)
-                        else loop(more, sawNull)
-                };
-                loop(xs, false)
-            }
-        case BExpr.Between(neg, a, lo, hi) =>
-            let x = eval(a, row);
-            let ge = compareOp(BinOp.Ge, a, lo, x, eval(lo, row));
-            let le = compareOp(BinOp.Le, a, hi, x, eval(hi, row));
-            let both = match (Eval.truth(ge), Eval.truth(le)) {
-                case (Some(false), _) => Some(false)
-                case (_, Some(false)) => Some(false)
-                case (Some(true), Some(true)) => Some(true)
-                case _ => None
-            };
-            Eval.ofTruth(Option.map(b -> b != neg, both))
-        case BExpr.Case(base, whens, els) =>
-            let test = match base {
-                case Some(b) => {
-                    let bv = eval(b, row);
-                    (w -> Eval.compare(bv, eval(w, row)) == Comparison.EqualTo)
-                }
-                case None => (w -> Eval.truth(eval(w, row)) == Some(true))
-            };
-            def loop(rest) = match rest {
-                case Nil => match els { case Some(x) => eval(x, row) case None => Value.Null }
-                case (w, t) :: more => if (test(w)) eval(t, row) else loop(more)
-            };
-            loop(whens)
-        case BExpr.Cast(a, aff) => Eval.cast(aff, eval(a, row))
-        case BExpr.Call(f, args) => Eval.callFunction(f, List.map(x -> eval(x, row), args))
     }
+
+    def evalLike(neg: Bool, a: BExpr, p: BExpr, esc: Option[BExpr], row: Row, env: Row): Value \ {Pager, Fail} =
+        let subject = eval(a, row, env);
+        let pattern = eval(p, row, env);
+        let escape = match esc {
+            case None => None
+            case Some(x) => match Eval.toText(eval(x, row, env)) {
+                case Some(s) if String.length(s) == 1 => Some(String.charAt(0, s))
+                case _ => Fail.fail(SqlError.Runtime("ESCAPE expression must be a single character"))
+            }
+        };
+        match (Eval.toText(subject), Eval.toText(pattern)) {
+            case (Some(s), Some(pt)) => Eval.ofBool(Eval.like(pt, s, escape) != neg)
+            case _ => Value.Null
+        }
+
+    def evalIn(neg: Bool, a: BExpr, xs: List[BExpr], row: Row, env: Row): Value \ {Pager, Fail} =
+        let x = eval(a, row, env);
+        if (x == Value.Null) Value.Null
+        else {
+            def loop(rest, sawNull) = match rest {
+                case Nil => if (sawNull) Value.Null else Eval.ofBool(neg)
+                case c :: more =>
+                    let y = eval(c, row, env);
+                    if (y == Value.Null) loop(more, true)
+                    else if (Eval.compare(coerce(a, c, x), coerce(c, a, y)) == Comparison.EqualTo) Eval.ofBool(not neg)
+                    else loop(more, sawNull)
+            };
+            loop(xs, false)
+        }
+
+    def evalBetween(neg: Bool, a: BExpr, lo: BExpr, hi: BExpr, row: Row, env: Row): Value \ {Pager, Fail} =
+        let x = eval(a, row, env);
+        let ge = compareOp(BinOp.Ge, a, lo, x, eval(lo, row, env));
+        let le = compareOp(BinOp.Le, a, hi, x, eval(hi, row, env));
+        let both = match (Eval.truth(ge), Eval.truth(le)) {
+            case (Some(false), _) => Some(false)
+            case (_, Some(false)) => Some(false)
+            case (Some(true), Some(true)) => Some(true)
+            case _ => None
+        };
+        Eval.ofTruth(Option.map(b -> b != neg, both))
+
+    def evalCase(base: Option[BExpr], whens: List[(BExpr, BExpr)], els: Option[BExpr], row: Row, env: Row): Value \ {Pager, Fail} =
+        let test = match base {
+            case Some(b) => {
+                let bv = eval(b, row, env);
+                (w -> Eval.compare(bv, eval(w, row, env)) == Comparison.EqualTo)
+            }
+            case None => (w -> Eval.truth(eval(w, row, env)) == Some(true))
+        };
+        def loop(rest) = match rest {
+            case Nil => match els { case Some(x) => eval(x, row, env) case None => Value.Null }
+            case (w, t) :: more => if (test(w)) eval(t, row, env) else loop(more)
+        };
+        loop(whens)
+
+    ///
+    /// `x [NOT] IN (values)` with three-valued logic: NULL subject gives NULL;
+    /// a match gives true; otherwise NULL if the set held a NULL, else false.
+    ///
+    def inValues(neg: Bool, lhsAff: Option[Affinity], a: BExpr, row: Row, env: Row, rhsAff: Option[Affinity], values: List[Value]): Value \ {Pager, Fail} =
+        let x = eval(a, row, env);
+        if (x == Value.Null) Value.Null
+        else {
+            let xc = coerceValue(lhsAff, rhsAff, x);
+            def loop(rest, sawNull) = match rest {
+                case Nil => if (sawNull) Value.Null else Eval.ofBool(neg)
+                case y :: more =>
+                    if (y == Value.Null) loop(more, true)
+                    else if (Eval.compare(xc, coerceValue(rhsAff, lhsAff, y)) == Comparison.EqualTo) Eval.ofBool(not neg)
+                    else loop(more, sawNull)
+            };
+            loop(values, false)
+        }
+
+    def exprAffinity(e: BExpr): Option[Affinity] = affinityOf(e)
 
     ///
     /// A comparison operator with SQLite's affinity rules applied to the operands.
@@ -549,7 +632,9 @@ pub mod SqlSlop.Exec {
     /// numeric affinity on one side pulls a text/blob/no-affinity operand
     /// to numeric; TEXT affinity on one side pulls a no-affinity operand to text.
     ///
-    def coerce(self: BExpr, other: BExpr, value: Value): Value = match (affinityOf(self), affinityOf(other)) {
+    def coerce(self: BExpr, other: BExpr, value: Value): Value = coerceValue(affinityOf(self), affinityOf(other), value)
+
+    def coerceValue(self: Option[Affinity], other: Option[Affinity], value: Value): Value = match (self, other) {
         case (None, Some(aff)) => Eval.applyAffinity(aff, value)
         case (Some(Affinity.BlobAffinity), Some(aff)) => if (isNumericAffinity(aff)) Eval.applyAffinity(aff, value) else value
         case (Some(Affinity.TextAffinity), Some(aff)) => if (isNumericAffinity(aff)) Eval.applyAffinity(aff, value) else value
@@ -565,6 +650,7 @@ pub mod SqlSlop.Exec {
 
     def affinityOf(e: BExpr): Option[Affinity] = match e {
         case BExpr.Col(_, aff)  => Some(aff)
+        case BExpr.Env(_, aff)  => Some(aff)
         case BExpr.Cast(_, aff) => Some(aff)
         case _                  => None
     }

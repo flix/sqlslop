@@ -3577,5 +3577,531 @@
     18
    ]
   ]
+ },
+ {
+  "sql": "SELECT TrackId, Name FROM Track WHERE AlbumId IN (SELECT AlbumId FROM Album WHERE ArtistId = 1) ORDER BY TrackId",
+  "columns": [
+   "TrackId",
+   "Name"
+  ],
+  "rows": [
+   [
+    1,
+    "For Those About To Rock (We Salute You)"
+   ],
+   [
+    6,
+    "Put The Finger On You"
+   ],
+   [
+    7,
+    "Let's Get It Up"
+   ],
+   [
+    8,
+    "Inject The Venom"
+   ],
+   [
+    9,
+    "Snowballed"
+   ],
+   [
+    10,
+    "Evil Walks"
+   ],
+   [
+    11,
+    "C.O.D."
+   ],
+   [
+    12,
+    "Breaking The Rules"
+   ],
+   [
+    13,
+    "Night Of The Long Knives"
+   ],
+   [
+    14,
+    "Spellbound"
+   ],
+   [
+    15,
+    "Go Down"
+   ],
+   [
+    16,
+    "Dog Eat Dog"
+   ],
+   [
+    17,
+    "Let There Be Rock"
+   ],
+   [
+    18,
+    "Bad Boy Boogie"
+   ],
+   [
+    19,
+    "Problem Child"
+   ],
+   [
+    20,
+    "Overdose"
+   ],
+   [
+    21,
+    "Hell Ain't A Bad Place To Be"
+   ],
+   [
+    22,
+    "Whole Lotta Rosie"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Artist WHERE ArtistId NOT IN (SELECT ArtistId FROM Album) ORDER BY Name LIMIT 5",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "A Cor Do Som"
+   ],
+   [
+    "Academy of St. Martin in the Fields, Sir Neville Marriner & William Bennett"
+   ],
+   [
+    "Aerosmith & Sierra Leone's Refugee Allstars"
+   ],
+   [
+    "Avril Lavigne"
+   ],
+   [
+    "Azymuth"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT c.CustomerId, c.LastName FROM Customer c WHERE NOT EXISTS (SELECT 1 FROM Invoice i WHERE i.CustomerId = c.CustomerId AND i.Total > 20) ORDER BY c.CustomerId LIMIT 5",
+  "columns": [
+   "CustomerId",
+   "LastName"
+  ],
+  "rows": [
+   [
+    1,
+    "Gonçalves"
+   ],
+   [
+    2,
+    "Köhler"
+   ],
+   [
+    3,
+    "Tremblay"
+   ],
+   [
+    4,
+    "Hansen"
+   ],
+   [
+    5,
+    "Wichterlová"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT al.Title, (SELECT COUNT(*) FROM Track t WHERE t.AlbumId = al.AlbumId) AS n FROM Album al WHERE al.ArtistId = 1 ORDER BY al.AlbumId",
+  "columns": [
+   "Title",
+   "n"
+  ],
+  "rows": [
+   [
+    "For Those About To Rock We Salute You",
+    10
+   ],
+   [
+    "Let There Be Rock",
+    8
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT InvoiceId, Total FROM Invoice WHERE Total = (SELECT MAX(Total) FROM Invoice)",
+  "columns": [
+   "InvoiceId",
+   "Total"
+  ],
+  "rows": [
+   [
+    404,
+    {
+     "real": "25.86"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n FROM Track WHERE AlbumId NOT IN (SELECT AlbumId FROM Album)",
+  "columns": [
+   "n"
+  ],
+  "rows": [
+   [
+    0
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n FROM Customer WHERE SupportRepId NOT IN (SELECT ReportsTo FROM Employee)",
+  "columns": [
+   "n"
+  ],
+  "rows": [
+   [
+    0
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n FROM Employee WHERE EmployeeId IN (SELECT ReportsTo FROM Employee)",
+  "columns": [
+   "n"
+  ],
+  "rows": [
+   [
+    3
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Genre g WHERE EXISTS (SELECT 1 FROM Track t WHERE t.GenreId = g.GenreId AND t.Milliseconds > 1500000) ORDER BY Name",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "Comedy"
+   ],
+   [
+    "Drama"
+   ],
+   [
+    "Rock"
+   ],
+   [
+    "Sci Fi & Fantasy"
+   ],
+   [
+    "Science Fiction"
+   ],
+   [
+    "TV Shows"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT (SELECT COUNT(*) FROM Album) AS albums, (SELECT COUNT(*) FROM Artist) AS artists, (SELECT Name FROM Artist ORDER BY ArtistId LIMIT 1) AS first_artist",
+  "columns": [
+   "albums",
+   "artists",
+   "first_artist"
+  ],
+  "rows": [
+   [
+    347,
+    275,
+    "AC/DC"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ar.Name FROM Artist ar WHERE (SELECT COUNT(*) FROM Album al WHERE al.ArtistId = ar.ArtistId) > 5 ORDER BY ar.Name",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "Deep Purple"
+   ],
+   [
+    "Iron Maiden"
+   ],
+   [
+    "Led Zeppelin"
+   ],
+   [
+    "Metallica"
+   ],
+   [
+    "Ozzy Osbourne"
+   ],
+   [
+    "U2"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT t.Name, t.UnitPrice FROM Track t WHERE t.UnitPrice > (SELECT AVG(UnitPrice) FROM Track) ORDER BY t.TrackId LIMIT 3",
+  "columns": [
+   "Name",
+   "UnitPrice"
+  ],
+  "rows": [
+   [
+    "Battlestar Galactica: The Story So Far",
+    {
+     "real": "1.99"
+    }
+   ],
+   [
+    "Occupation / Precipice",
+    {
+     "real": "1.99"
+    }
+   ],
+   [
+    "Exodus, Pt. 1",
+    {
+     "real": "1.99"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT c.Country, (SELECT SUM(i.Total) FROM Invoice i WHERE i.CustomerId = c.CustomerId) AS spent FROM Customer c WHERE c.CustomerId <= 3 ORDER BY c.CustomerId",
+  "columns": [
+   "Country",
+   "spent"
+  ],
+  "rows": [
+   [
+    "Brazil",
+    {
+     "real": "39.62"
+    }
+   ],
+   [
+    "Germany",
+    {
+     "real": "37.620000000000005"
+    }
+   ],
+   [
+    "Canada",
+    {
+     "real": "39.62"
+    }
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Name FROM Track WHERE TrackId IN (SELECT TrackId FROM PlaylistTrack WHERE PlaylistId = 18) ORDER BY TrackId",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "Now's The Time"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n FROM Track t WHERE t.GenreId IN (SELECT GenreId FROM Genre WHERE Name LIKE '%Rock%')",
+  "columns": [
+   "n"
+  ],
+  "rows": [
+   [
+    1309
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT al.Title FROM Album al WHERE EXISTS (SELECT 1 FROM Track t WHERE t.AlbumId = al.AlbumId AND t.Composer IS NULL) AND NOT EXISTS (SELECT 1 FROM Track t WHERE t.AlbumId = al.AlbumId AND t.Composer IS NOT NULL) ORDER BY al.AlbumId LIMIT 3",
+  "columns": [
+   "Title"
+  ],
+  "rows": [
+   [
+    "Balls to the Wall"
+   ],
+   [
+    "Warner 25 Anos"
+   ],
+   [
+    "Alcohol Fueled Brewtality Live! [Disc 1]"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT x FROM (SELECT ArtistId AS x FROM Artist) WHERE x IN (SELECT ArtistId FROM Album WHERE Title LIKE 'A%') ORDER BY x LIMIT 5",
+  "columns": [
+   "x"
+  ],
+  "rows": [
+   [
+    8
+   ],
+   [
+    11
+   ],
+   [
+    18
+   ],
+   [
+    19
+   ],
+   [
+    21
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT g.Name, (SELECT MAX(Milliseconds) FROM Track t WHERE t.GenreId = g.GenreId) AS longest FROM Genre g WHERE g.GenreId <= 3 ORDER BY g.GenreId",
+  "columns": [
+   "Name",
+   "longest"
+  ],
+  "rows": [
+   [
+    "Rock",
+    1612329
+   ],
+   [
+    "Jazz",
+    907520
+   ],
+   [
+    "Metal",
+    816509
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT COUNT(*) AS n FROM Invoice i WHERE i.Total > (SELECT AVG(Total) FROM Invoice i2 WHERE i2.CustomerId = i.CustomerId)",
+  "columns": [
+   "n"
+  ],
+  "rows": [
+   [
+    168
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT TrackId FROM Track WHERE TrackId = (SELECT MAX(TrackId) FROM Track WHERE AlbumId = 1)",
+  "columns": [
+   "TrackId"
+  ],
+  "rows": [
+   [
+    14
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT 1 IN (SELECT 1) AS a, 2 IN (SELECT 1) AS b, NULL IN (SELECT 1) AS c, 1 NOT IN (SELECT NULL) AS d, 1 IN (SELECT 2 WHERE 0) AS e, EXISTS (SELECT 1 WHERE 0) AS f, (SELECT 1 WHERE 0) AS g, (SELECT 5) AS h",
+  "columns": [
+   "a",
+   "b",
+   "c",
+   "d",
+   "e",
+   "f",
+   "g",
+   "h"
+  ],
+  "rows": [
+   [
+    1,
+    0,
+    null,
+    null,
+    0,
+    0,
+    null,
+    5
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT ar.Name FROM Artist ar WHERE EXISTS (SELECT 1 FROM Album al WHERE al.ArtistId = ar.ArtistId AND EXISTS (SELECT 1 FROM Track t WHERE t.AlbumId = al.AlbumId AND t.GenreId = 2)) ORDER BY ar.Name LIMIT 5",
+  "columns": [
+   "Name"
+  ],
+  "rows": [
+   [
+    "Aaron Goldberg"
+   ],
+   [
+    "Aisha Duo"
+   ],
+   [
+    "Antônio Carlos Jobim"
+   ],
+   [
+    "Billy Cobham"
+   ],
+   [
+    "Dennis Chambers"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT CustomerId FROM Customer WHERE CustomerId IN (SELECT CustomerId FROM Invoice GROUP BY CustomerId HAVING SUM(Total) > 45) ORDER BY CustomerId",
+  "columns": [
+   "CustomerId"
+  ],
+  "rows": [
+   [
+    6
+   ],
+   [
+    26
+   ],
+   [
+    45
+   ],
+   [
+    46
+   ],
+   [
+    57
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT al.AlbumId, al.Title FROM Album al WHERE al.AlbumId = (SELECT t.AlbumId FROM Track t WHERE t.AlbumId = al.AlbumId ORDER BY t.Milliseconds DESC LIMIT 1) AND al.ArtistId = 1 ORDER BY al.AlbumId",
+  "columns": [
+   "AlbumId",
+   "Title"
+  ],
+  "rows": [
+   [
+    1,
+    "For Those About To Rock We Salute You"
+   ],
+   [
+    4,
+    "Let There Be Rock"
+   ]
+  ]
+ },
+ {
+  "sql": "SELECT Title FROM Album WHERE ArtistId = '1' AND AlbumId IN (SELECT AlbumId FROM Track WHERE UnitPrice = '0.99') ORDER BY AlbumId",
+  "columns": [
+   "Title"
+  ],
+  "rows": [
+   [
+    "For Those About To Rock We Salute You"
+   ],
+   [
+    "Let There Be Rock"
+   ]
+  ]
  }
 ]

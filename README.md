@@ -19,7 +19,8 @@ milestones.
 | M7 index b-trees: seeks for equality prefixes and ranges, planner picks them, `explain` | done |
 | M8 CLI: REPL with dot-commands, `--format=table|csv|json`, parse errors with a caret | done |
 | M9 derived tables `FROM (SELECT …)`, views, `JOIN … USING`, `NATURAL JOIN` | done |
-| M10 subqueries in expressions (`IN`, `EXISTS`, scalar, correlated) | next |
+| M10 subqueries in expressions: `IN (SELECT …)`, `EXISTS`, scalar, uncorrelated and correlated | done |
+| M11 compound `SELECT` (`UNION`, `INTERSECT`, `EXCEPT`), `VALUES`, `RIGHT`/`FULL JOIN` | next |
 
 ## Usage
 
@@ -224,15 +225,18 @@ optional `<`/`<=`/`>`/`>=`/`BETWEEN` range on the next column is an index
 range walk followed by a rowid seek per hit (automatic `PRIMARY KEY`
 indexes included; only BINARY-collated, non-partial, ascending indexes are
 used); anything else is a scan, and joins without a usable key materialise
-the right table once. `sqlslop explain` shows the choice. Subqueries are
-not supported. The full grammar:
+the right table once. `sqlslop explain` shows the choice. Subqueries in
+expressions may refer to the enclosing queries' columns; uncorrelated ones
+are evaluated once, correlated ones per row, with the inner table reached
+through an index when the correlation allows. The full grammar:
 
 ```
 SELECT [DISTINCT] cols FROM src [AS a] {[NATURAL] [LEFT|INNER|CROSS] JOIN src [ON e | USING (c, ...)] | , src}
 src: table | view | (SELECT ...)
 [WHERE e] [GROUP BY e, ...] [HAVING e] [ORDER BY e [ASC|DESC], ...] [LIMIT n [OFFSET m]]
 e: literals, t.c, unary - + NOT, || * / % + - < <= > >= = != IS [NOT] AND OR,
-   IS [NOT] NULL, [NOT] IN (...), [NOT] LIKE p [ESCAPE c], [NOT] BETWEEN a AND b,
+   IS [NOT] NULL, [NOT] IN (...), [NOT] IN (SELECT ...), [NOT] EXISTS (SELECT ...),
+   (SELECT ...) as a scalar, [NOT] LIKE p [ESCAPE c], [NOT] BETWEEN a AND b,
    CASE, CAST(e AS type), f(args), count(*)
 CREATE TABLE with inline and table-level constraints (FOREIGN KEY, CHECK, DEFAULT,
    COLLATE, ON CONFLICT clauses are parsed and ignored), WITHOUT ROWID detected

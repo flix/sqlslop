@@ -226,7 +226,14 @@ pub mod SqlSlop.Sql.Parser {
         loop(notExpr())
 
     def notExpr(): Expr \ {Cursor, Fail} =
-        if (accept("NOT")) Expr.Unary(UnOp.Not, notExpr()) else equality()
+        if (peekIs("NOT") and peekIsAt(1, "EXISTS")) {
+            Cursor.advance();
+            match primary() {
+                case Expr.Exists(false, q) => Expr.Exists(true, q)
+                case other => Expr.Unary(UnOp.Not, other)
+            }
+        }
+        else if (accept("NOT")) Expr.Unary(UnOp.Not, notExpr()) else equality()
 
     def equality(): Expr \ {Cursor, Fail} =
         def loop(l) = {
@@ -248,8 +255,14 @@ pub mod SqlSlop.Sql.Parser {
                 if (neg) Cursor.advance() else ();
                 if (accept("IN")) {
                     expectSym("(");
-                    let xs = if (acceptSym(")")) Nil else { let l2 = commaList(expr); expectSym(")"); l2 };
-                    loop(Expr.In(neg, l, xs))
+                    if (peekIs("SELECT")) {
+                        let q = selectStmt();
+                        expectSym(")");
+                        loop(Expr.InSelect(neg, l, q))
+                    } else {
+                        let xs = if (acceptSym(")")) Nil else { let l2 = commaList(expr); expectSym(")"); l2 };
+                        loop(Expr.In(neg, l, xs))
+                    }
                 }
                 else if (accept("LIKE")) {
                     let p = comparison();
@@ -307,16 +320,30 @@ pub mod SqlSlop.Sql.Parser {
 
     def primary(): Expr \ {Cursor, Fail} =
         let nextIsParen = Cursor.peekAt(1) == Token.Sym("(");
+        let nextIsSelect = Token.isWord("SELECT", Cursor.peekAt(1));
         match Cursor.peek() {
         case Token.IntLit(i)  => { Cursor.advance(); Expr.Lit(Value.Integer(i)) }
         case Token.RealLit(r) => { Cursor.advance(); Expr.Lit(Value.Real(r)) }
         case Token.StrLit(s)  => { Cursor.advance(); Expr.Lit(Value.Text(s)) }
         case Token.BlobLit(b) => { Cursor.advance(); Expr.Lit(Value.Blob(b)) }
+        case Token.Sym("(") if nextIsSelect => {
+            Cursor.advance();
+            let q = selectStmt();
+            expectSym(")");
+            Expr.Scalar(q)
+        }
         case Token.Sym("(")   => {
             Cursor.advance();
             let e = expr();
             expectSym(")");
             e
+        }
+        case Token.Word(w) if String.toUpperCase(w) == "EXISTS" and nextIsParen => {
+            Cursor.advance();
+            expectSym("(");
+            let q = selectStmt();
+            expectSym(")");
+            Expr.Exists(false, q)
         }
         case Token.Word(w) if String.toUpperCase(w) == "NULL" => { Cursor.advance(); Expr.Lit(Value.Null) }
         case Token.Word(w) if String.toUpperCase(w) == "CASE" => { Cursor.advance(); caseExpr() }

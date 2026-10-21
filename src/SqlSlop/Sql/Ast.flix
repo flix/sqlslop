@@ -51,6 +51,12 @@ pub mod SqlSlop.Sql.Ast {
         case Cast(Expr, String)
         // function name as written, DISTINCT flag, arguments
         case Call(String, Bool, List[Expr])
+        // negated, subject, subquery producing one column
+        case InSelect(Bool, Expr, Select)
+        // negated, subquery
+        case Exists(Bool, Select)
+        // scalar subquery: first column of the first row, NULL if none
+        case Scalar(Select)
     }
 
     pub enum ResultColumn {
@@ -159,6 +165,9 @@ pub mod SqlSlop.Sql.Ast {
             "CASE${b}${ws}${el} END"
         case Expr.Cast(a, t)          => "CAST(${exprToSql(a)} AS ${t})"
         case Expr.Call(f, d, args)    => "${f}(${if (d) "DISTINCT " else ""}${exprList(args)})"
+        case Expr.InSelect(neg, a, q) => "(${exprToSql(a)} ${if (neg) "NOT " else ""}IN (${selectToSql(q)}))"
+        case Expr.Exists(neg, q)      => "${if (neg) "NOT " else ""}EXISTS (${selectToSql(q)})"
+        case Expr.Scalar(q)           => "(${selectToSql(q)})"
     }
 
     ///
@@ -183,6 +192,9 @@ pub mod SqlSlop.Sql.Ast {
         case Expr.Case(b, ws, els)       => Option.exists(containsAggregate, b) or List.exists(w -> containsAggregate(fst(w)) or containsAggregate(snd(w)), ws) or Option.exists(containsAggregate, els)
         case Expr.Cast(a, _)             => containsAggregate(a)
         case Expr.Call(f, _, args)       => isAggregateCall(f, args) or List.exists(containsAggregate, args)
+        case Expr.InSelect(_, a, _)      => containsAggregate(a)
+        case Expr.Exists(_, _)           => false
+        case Expr.Scalar(_)              => false
     }
 
     ///
