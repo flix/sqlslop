@@ -1,0 +1,5 @@
+[package]
+version = "0.1.0"
+flix    = "0.79.0"
+
+# repository = "github:<owner>/sqlslop"
