@@ -18,6 +18,7 @@ pub mod SqlSlop.Exec {
     use SqlSlop.Plan.BExpr
     use SqlSlop.Plan.Plan
     use SqlSlop.Plan.Query
+    use SqlSlop.Plan.Relation
     use SqlSlop.Record
     use SqlSlop.Schema
     use SqlSlop.Schema.Affinity
@@ -59,162 +60,199 @@ pub mod SqlSlop.Exec {
     pub def runQuery(q: Query): List[Row] \ {Pager, Fail} = Emit.collect(() -> execute(q#plan))
 
     ///
-    /// Runs a plan, emitting each output row.
+    /// Runs a plan, emitting each output row. Each operator lives in its own
+    /// function: the JVM limits method size and every `run … with handler`
+    /// expands to a lot of bytecode.
     ///
     pub def execute(p: Plan): Unit \ {Emit[Row], Pager, Fail} = match p {
-        case Plan.Single => Emit.emit(Vector#{})
-        case Plan.Scan(t, access) => accessRows(t, access, Vector#{}, row -> Emit.emit(row))
-        case Plan.Filter(child, pred) =>
-            run {
-                execute(child)
-            } with handler Emit {
-                def emit(row, k) = {
-                    if (Eval.truth(eval(pred, row)) == Some(true)) Emit.emit(row) else ();
-                    k()
-                }
-            }
-        case Plan.NestedLoop(left, t, kind, on, Access.Full) => region rc {
-            let buf = MutList.empty(rc);
-            BTree.forEachRow(t#rootPage, r -> MutList.push(toRow(t, fst(r), snd(r)), buf));
-            let right = MutList.toVector(buf);
-            let nulls = Vector.init(_ -> Value.Null, Vector.length(t#columns) + 1);
-            run {
-                execute(left)
-            } with handler Emit {
-                def emit(lrow, k) = {
-                    let any = Vector.foldLeft((acc, rrow) -> {
-                        let row = Vector.append(lrow, rrow);
-                        if (onHolds(on, row)) { Emit.emit(row); true } else acc
-                    }, false, right);
-                    if (not any and kind == JoinKind.Left) Emit.emit(Vector.append(lrow, nulls)) else ();
-                    k()
-                }
+        case Plan.Single                                   => Emit.emit(Vector#{})
+        case Plan.Scan(rel, access)                        => accessRows(rel, access, Vector#{}, row -> Emit.emit(row))
+        case Plan.Filter(child, pred)                      => execFilter(child, pred)
+        case Plan.NestedLoop(left, rel, kind, on, Access.Full) => execNestedLoopFull(left, rel, kind, on)
+        case Plan.NestedLoop(left, rel, kind, on, access)  => execNestedLoopKeyed(left, rel, kind, on, access)
+        case Plan.Aggregate(child, width, keys, specs)     => execAggregate(child, width, keys, specs)
+        case Plan.Sort(child, keys)                        => execSort(child, keys)
+        case Plan.Project(child, exprs)                    => execProject(child, exprs)
+        case Plan.Distinct(child)                          => execDistinct(child)
+        case Plan.Limit(child, limit, offset)              => execLimit(child, limit, offset)
+    }
+
+    def execFilter(child: Plan, pred: BExpr): Unit \ {Emit[Row], Pager, Fail} =
+        run {
+            execute(child)
+        } with handler Emit {
+            def emit(row, k) = {
+                if (Eval.truth(eval(pred, row)) == Some(true)) Emit.emit(row) else ();
+                k()
             }
         }
-        case Plan.NestedLoop(left, t, kind, on, access) =>
-            let nulls = Vector.init(_ -> Value.Null, Vector.length(t#columns) + 1);
-            run {
-                execute(left)
-            } with handler Emit {
-                def emit(lrow, k) = region rc {
-                    let any = Ref.fresh(rc, false);
-                    accessRows(t, access, lrow, rrow -> {
-                        let row = Vector.append(lrow, rrow);
-                        if (onHolds(on, row)) { Ref.put(true, any); Emit.emit(row) } else ()
-                    });
-                    if (not Ref.get(any) and kind == JoinKind.Left) Emit.emit(Vector.append(lrow, nulls)) else ();
-                    k()
-                }
-            }
-        case Plan.Aggregate(child, width, keys, specs) => region rc {
-            let groups = MutMap.empty(rc);
-            // bare columns come from the first row of the group, or from the
-            // row of the extreme when there is exactly one min()/max()
-            let extreme = match List.filter(sp -> (snd(sp))#name == "min" or (snd(sp))#name == "max", List.zipWithIndex(specs)) {
-                case (i, _) :: Nil => Some(i)
-                case _ => None
-            };
-            run {
-                execute(child)
-            } with handler Emit {
-                def emit(row, k) = {
-                    let key = List.toVector(List.map(e -> Eval.normalizeKey(eval(e, row)), keys));
-                    let (rep, accs) = match MutMap.get(key, groups) {
-                        case Some(g) => g
-                        case None    => (row, List.map(initial, specs) |> List.toVector)
-                    };
-                    let stepped = Vector.mapWithIndex((i, pair) -> step(Option.getWithDefault(countStar(), List.nth(i, specs)), pair, row), accs);
-                    let rep1 = match extreme {
-                        case Some(i) if snd(Vector.get(i, stepped)) => row
-                        case _ => rep
-                    };
-                    MutMap.put(key, (rep1, Vector.map(fst, stepped)), groups);
-                    k()
-                }
-            };
-            let finals = accs -> Vector.map(a -> finish(fst(a)), accs);
-            if (MutMap.isEmpty(groups) and List.isEmpty(keys))
-                Emit.emit(Vector.append(Vector.init(_ -> Value.Null, width), finals(List.map(initial, specs) |> List.toVector)))
-            else
-                MutMap.forEach((_, g) -> Emit.emit(Vector.append(fst(g), finals(snd(g)))), groups)
-        }
-        case Plan.Sort(child, keys) => region rc {
-            let buf = MutList.empty(rc);
-            run {
-                execute(child)
-            } with handler Emit {
-                def emit(row, k) = { MutList.push(row, buf); k() }
-            };
-            MutList.sortWith((a, b) -> compareRows(keys, a, b), buf);
-            MutList.forEach(row -> Emit.emit(row), buf)
-        }
-        case Plan.Project(child, exprs) =>
-            run {
-                execute(child)
-            } with handler Emit {
-                def emit(row, k) = {
-                    Emit.emit(List.toVector(List.map(e -> eval(e, row), exprs)));
-                    k()
-                }
-            }
-        case Plan.Distinct(child) => region rc {
-            let seen = MutSet.empty(rc);
-            run {
-                execute(child)
-            } with handler Emit {
-                def emit(row, k) = {
-                    let key = Vector.map(Eval.normalizeKey, row);
-                    if (MutSet.memberOf(key, seen)) () else { MutSet.add(key, seen); Emit.emit(row) };
-                    k()
-                }
+
+    ///
+    /// A join whose right side has no usable key: the right relation is
+    /// materialised once and every left row is matched against it.
+    ///
+    def execNestedLoopFull(left: Plan, rel: Relation, kind: JoinKind, on: Option[BExpr]): Unit \ {Emit[Row], Pager, Fail} = region rc {
+        let buf = MutList.empty(rc);
+        accessRows(rel, Access.Full, Vector#{}, row -> MutList.push(row, buf));
+        let right = MutList.toVector(buf);
+        let nulls = Vector.init(_ -> Value.Null, relationWidth(rel));
+        run {
+            execute(left)
+        } with handler Emit {
+            def emit(lrow, k) = {
+                let any = Vector.foldLeft((acc, rrow) -> {
+                    let row = Vector.append(lrow, rrow);
+                    if (onHolds(on, row)) { Emit.emit(row); true } else acc
+                }, false, right);
+                if (not any and kind == JoinKind.Left) Emit.emit(Vector.append(lrow, nulls)) else ();
+                k()
             }
         }
-        case Plan.Limit(child, limit, offset) => region rc {
-            let max = match limit {
-                case None => -1i64
-                case Some(e) => match Eval.castInt(eval(e, Vector#{})) {
-                    case Some(n) => if (n < 0i64) -1i64 else n
-                    case None    => Fail.fail(SqlError.Runtime("LIMIT must be an integer"))
-                }
-            };
-            let skip = match offset {
-                case None => 0i64
-                case Some(e) => match Eval.castInt(eval(e, Vector#{})) {
-                    case Some(n) => Int64.max(0i64, n)
-                    case None    => Fail.fail(SqlError.Runtime("OFFSET must be an integer"))
-                }
-            };
-            let seen = Ref.fresh(rc, 0i64);
-            let sent = Ref.fresh(rc, 0i64);
-            run {
-                execute(child)
-            } with handler Emit {
-                def emit(row, k) = {
-                    let i = Ref.get(seen);
-                    Ref.put(i + 1i64, seen);
-                    if (i >= skip and (max < 0i64 or Ref.get(sent) < max)) {
-                        Ref.put(Ref.get(sent) + 1i64, sent);
-                        Emit.emit(row)
-                    } else ();
-                    k()
-                }
+    }
+
+    ///
+    /// A join whose right side is reached through a key computed from each left row.
+    ///
+    def execNestedLoopKeyed(left: Plan, rel: Relation, kind: JoinKind, on: Option[BExpr], access: Access): Unit \ {Emit[Row], Pager, Fail} =
+        let nulls = Vector.init(_ -> Value.Null, relationWidth(rel));
+        run {
+            execute(left)
+        } with handler Emit {
+            def emit(lrow, k) = region rc {
+                let any = Ref.fresh(rc, false);
+                accessRows(rel, access, lrow, rrow -> {
+                    let row = Vector.append(lrow, rrow);
+                    if (onHolds(on, row)) { Ref.put(true, any); Emit.emit(row) } else ()
+                });
+                if (not Ref.get(any) and kind == JoinKind.Left) Emit.emit(Vector.append(lrow, nulls)) else ();
+                k()
+            }
+        }
+
+    def execAggregate(child: Plan, width: Int32, keys: List[BExpr], specs: List[AggSpec]): Unit \ {Emit[Row], Pager, Fail} = region rc {
+        let groups = MutMap.empty(rc);
+        // bare columns come from the first row of the group, or from the
+        // row of the extreme when there is exactly one min()/max()
+        let extreme = match List.filter(sp -> (snd(sp))#name == "min" or (snd(sp))#name == "max", List.zipWithIndex(specs)) {
+            case (i, _) :: Nil => Some(i)
+            case _ => None
+        };
+        run {
+            execute(child)
+        } with handler Emit {
+            def emit(row, k) = {
+                let key = List.toVector(List.map(e -> Eval.normalizeKey(eval(e, row)), keys));
+                let (rep, accs) = match MutMap.get(key, groups) {
+                    case Some(g) => g
+                    case None    => (row, List.map(initial, specs) |> List.toVector)
+                };
+                let stepped = Vector.mapWithIndex((i, pair) -> step(Option.getWithDefault(countStar(), List.nth(i, specs)), pair, row), accs);
+                let rep1 = match extreme {
+                    case Some(i) if snd(Vector.get(i, stepped)) => row
+                    case _ => rep
+                };
+                MutMap.put(key, (rep1, Vector.map(fst, stepped)), groups);
+                k()
+            }
+        };
+        let finals = accs -> Vector.map(a -> finish(fst(a)), accs);
+        if (MutMap.isEmpty(groups) and List.isEmpty(keys))
+            Emit.emit(Vector.append(Vector.init(_ -> Value.Null, width), finals(List.map(initial, specs) |> List.toVector)))
+        else
+            MutMap.forEach((_, g) -> Emit.emit(Vector.append(fst(g), finals(snd(g)))), groups)
+    }
+
+    def execSort(child: Plan, keys: List[(BExpr, Bool)]): Unit \ {Emit[Row], Pager, Fail} = region rc {
+        let buf = MutList.empty(rc);
+        run {
+            execute(child)
+        } with handler Emit {
+            def emit(row, k) = { MutList.push(row, buf); k() }
+        };
+        MutList.sortWith((a, b) -> compareRows(keys, a, b), buf);
+        MutList.forEach(row -> Emit.emit(row), buf)
+    }
+
+    def execProject(child: Plan, exprs: List[BExpr]): Unit \ {Emit[Row], Pager, Fail} =
+        run {
+            execute(child)
+        } with handler Emit {
+            def emit(row, k) = {
+                Emit.emit(List.toVector(List.map(e -> eval(e, row), exprs)));
+                k()
+            }
+        }
+
+    def execDistinct(child: Plan): Unit \ {Emit[Row], Pager, Fail} = region rc {
+        let seen = MutSet.empty(rc);
+        run {
+            execute(child)
+        } with handler Emit {
+            def emit(row, k) = {
+                let key = Vector.map(Eval.normalizeKey, row);
+                if (MutSet.memberOf(key, seen)) () else { MutSet.add(key, seen); Emit.emit(row) };
+                k()
+            }
+        }
+    }
+
+    def execLimit(child: Plan, limit: Option[BExpr], offset: Option[BExpr]): Unit \ {Emit[Row], Pager, Fail} = region rc {
+        let max = match limit {
+            case None => -1i64
+            case Some(e) => match Eval.castInt(eval(e, Vector#{})) {
+                case Some(n) => if (n < 0i64) -1i64 else n
+                case None    => Fail.fail(SqlError.Runtime("LIMIT must be an integer"))
+            }
+        };
+        let skip = match offset {
+            case None => 0i64
+            case Some(e) => match Eval.castInt(eval(e, Vector#{})) {
+                case Some(n) => Int64.max(0i64, n)
+                case None    => Fail.fail(SqlError.Runtime("OFFSET must be an integer"))
+            }
+        };
+        let seen = Ref.fresh(rc, 0i64);
+        let sent = Ref.fresh(rc, 0i64);
+        run {
+            execute(child)
+        } with handler Emit {
+            def emit(row, k) = {
+                let i = Ref.get(seen);
+                Ref.put(i + 1i64, seen);
+                if (i >= skip and (max < 0i64 or Ref.get(sent) < max)) {
+                    Ref.put(Ref.get(sent) + 1i64, sent);
+                    Emit.emit(row)
+                } else ();
+                k()
             }
         }
     }
 
     def countStar(): AggSpec = { name = "count", arg = None, distinct = false, separator = None }
 
+    def relationWidth(rel: Relation): Int32 = match rel {
+        case Relation.Base(t)       => Vector.length(t#columns) + 1
+        case Relation.Derived(_, w) => w
+    }
+
     ///
-    /// Calls `f` on each row of `t` reached through `access`, whose key
-    /// expressions are evaluated over `outer`.
+    /// Calls `f` on each row of `rel` reached through `access`, whose key
+    /// expressions are evaluated over `outer`. A derived relation runs its
+    /// plan; its rows carry no rowid.
     ///
-    def accessRows(t: Table, access: Access, outer: Row, f: Row -> Unit \ ef): Unit \ {ef, Pager, Fail} = match access {
-        case Access.Full => BTree.forEachRow(t#rootPage, r -> f(toRow(t, fst(r), snd(r))))
-        case Access.Rowid(key) => match seekRow(t, eval(key, outer)) {
+    def accessRows(rel: Relation, access: Access, outer: Row, f: Row -> Unit \ ef): Unit \ {ef, Pager, Fail} = match (rel, access) {
+        case (Relation.Derived(sub, _), _) =>
+            run {
+                execute(sub)
+            } with handler Emit {
+                def emit(row, k) = { f(row); k() }
+            }
+        case (Relation.Base(t), Access.Full) => BTree.forEachRow(t#rootPage, r -> f(toRow(t, fst(r), snd(r))))
+        case (Relation.Base(t), Access.Rowid(key)) => match seekRow(t, eval(key, outer)) {
             case Some(row) => f(row)
             case None      => ()
         }
-        case Access.IndexRange(ix, eqs, lo, hi) =>
+        case (Relation.Base(t), Access.IndexRange(ix, eqs, lo, hi)) =>
             let affinities = Vector.toList(Vector.map(c -> Option.map(i -> (Vector.get(i, t#columns))#affinity, Schema.columnIndex(fst(c), t)) |> Option.getWithDefault(Affinity.BlobAffinity), ix#columns));
             let keyed = (i, e) -> Eval.applyAffinity(Option.getWithDefault(Affinity.BlobAffinity, List.nth(i, affinities)), eval(e, outer));
             let eqValues = List.mapWithIndex(keyed, eqs);

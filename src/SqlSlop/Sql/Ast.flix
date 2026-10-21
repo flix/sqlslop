@@ -60,7 +60,15 @@ pub mod SqlSlop.Sql.Ast {
         case Col(Expr, Option[String], String)
     }
 
-    pub type alias TableRef = { name = String, asName = Option[String] }
+    ///
+    /// What a FROM item refers to: a table or view by name, or a subquery.
+    ///
+    pub enum TableSource {
+        case Named(String)
+        case Derived(Select)
+    }
+
+    pub type alias TableRef = { source = TableSource, asName = Option[String] }
 
     pub enum JoinKind with Eq, ToString {
         case Inner
@@ -68,7 +76,8 @@ pub mod SqlSlop.Sql.Ast {
         case Cross
     }
 
-    pub type alias Join = { kind = JoinKind, table = TableRef, on = Option[Expr] }
+    // `usingCols` lists the columns of a USING clause; `natural` marks NATURAL JOIN.
+    pub type alias Join = { kind = JoinKind, table = TableRef, on = Option[Expr], usingCols = List[String], natural = Bool }
 
     pub type alias Select = {
         distinct = Bool,
@@ -112,10 +121,18 @@ pub mod SqlSlop.Sql.Ast {
         partial = Option[Expr]
     }
 
+    pub type alias CreateView = {
+        name = String,
+        // optional column names renaming the query's result columns
+        columns = List[String],
+        body = Select
+    }
+
     pub enum Stmt {
         case Select(Select)
         case CreateTable(CreateTable)
         case CreateIndex(CreateIndex)
+        case CreateView(CreateView)
     }
 
     ///
@@ -190,8 +207,10 @@ pub mod SqlSlop.Sql.Ast {
             case Some((t, joins)) =>
                 let js = List.map(j -> {
                     let kind = match j#kind { case JoinKind.Inner => "JOIN" case JoinKind.Left => "LEFT JOIN" case JoinKind.Cross => "CROSS JOIN" };
+                    let natural = if (j#natural) "NATURAL " else "";
                     let on = match j#on { case Some(e) => " ON ${exprToSql(e)}" case None => "" };
-                    " ${kind} ${tableRef(j#table)}${on}"
+                    let using = if (List.isEmpty(j#usingCols)) "" else " USING (${List.map(ident, j#usingCols) |> List.join(", ")})";
+                    " ${natural}${kind} ${tableRef(j#table)}${on}${using}"
                 }, joins) |> List.join("");
                 " FROM ${tableRef(t)}${js}"
         };
@@ -232,10 +251,18 @@ pub mod SqlSlop.Sql.Ast {
         let partial = match x#partial { case Some(e) => " WHERE ${exprToSql(e)}" case None => "" };
         "CREATE ${if (x#unique) "UNIQUE " else ""}INDEX ${ident(x#name)} ON ${ident(x#table)} (${cols})${partial}"
 
+    ///
+    /// Prints a CREATE VIEW statement in canonical form.
+    ///
+    pub def createViewToSql(v: CreateView): String =
+        let cols = if (List.isEmpty(v#columns)) "" else " (${List.map(ident, v#columns) |> List.join(", ")})";
+        "CREATE VIEW ${ident(v#name)}${cols} AS ${selectToSql(v#body)}"
+
     pub def stmtToSql(s: Stmt): String = match s {
         case Stmt.Select(q)      => selectToSql(q)
         case Stmt.CreateTable(t) => createTableToSql(t)
         case Stmt.CreateIndex(x) => createIndexToSql(x)
+        case Stmt.CreateView(v)  => createViewToSql(v)
     }
 
     ///
@@ -248,10 +275,15 @@ pub mod SqlSlop.Sql.Ast {
             and not SqlSlop.Sql.isReserved(s);
         if (plain) s else "\"${String.replace(src = "\"", dst = "\"\"", s)}\""
 
-    def tableRef(t: TableRef): String = match t#asName {
-        case Some(a) => "${ident(t#name)} AS ${ident(a)}"
-        case None    => ident(t#name)
-    }
+    def tableRef(t: TableRef): String =
+        let base = match t#source {
+            case TableSource.Named(n)  => ident(n)
+            case TableSource.Derived(q) => "(${selectToSql(q)})"
+        };
+        match t#asName {
+            case Some(a) => "${base} AS ${ident(a)}"
+            case None    => base
+        }
 
     def exprList(xs: List[Expr]): String = List.map(exprToSql, xs) |> List.join(", ")
 

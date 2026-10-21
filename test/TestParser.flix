@@ -90,8 +90,20 @@ def parserJoins(): Unit \ Assert =
     Assert.assertEq(expected = "SELECT * FROM a JOIN b ON (a.id = b.id) LEFT JOIN c AS cc ON (b.id = cc.id) CROSS JOIN d JOIN e",
         stmt("select * from a inner join b on a.id = b.id left outer join c cc on b.id = cc.id cross join d join e"));
     Assert.assertEq(expected = "SELECT * FROM a CROSS JOIN b WHERE (a.x = b.x)", stmt("select * from a, b where a.x = b.x"));
-    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from a natural join b")));
-    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from a join b using (id)")))
+    Assert.assertEq(expected = "SELECT * FROM a NATURAL JOIN b", stmt("select * from a natural join b"));
+    Assert.assertEq(expected = "SELECT * FROM a NATURAL LEFT JOIN b", stmt("select * from a natural left outer join b"));
+    Assert.assertEq(expected = "SELECT * FROM a JOIN b USING (id, x)", stmt("select * from a join b using (id, x)"));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from a natural join b on a.id = b.id")));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from a join b on a.id = b.id using (id)")))
+
+@Test
+def parserDerivedTablesAndViews(): Unit \ Assert =
+    Assert.assertEq(expected = "SELECT d.x FROM (SELECT 1 AS x) AS d", stmt("select d.x from (select 1 as x) d"));
+    Assert.assertEq(expected = "SELECT * FROM (SELECT * FROM t WHERE (a = 1)) JOIN (SELECT b FROM u) AS v ON (v.b = a)",
+        stmt("select * from (select * from t where a = 1) join (select b from u) as v on v.b = a"));
+    Assert.assertEq(expected = "CREATE VIEW v (x, y) AS SELECT a, b FROM t", stmt("CREATE VIEW v(x, y) as select a, b from t"));
+    Assert.assertEq(expected = "CREATE VIEW w AS SELECT * FROM v WHERE (x = 1)", stmt("create temp view if not exists main.w as select * from v where x = 1"));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select * from (t)")))
 
 @Test
 def parserErrorsCarryPositions(): Unit \ Assert =
@@ -129,7 +141,7 @@ def parserCreateIndex(): Unit \ Assert =
 
 @Test
 def parserRejectsUnsupportedStatements(): Unit \ Assert =
-    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("CREATE VIEW v AS SELECT 1")));
+    Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END")));
     Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("CREATE TABLE t AS SELECT 1")));
     Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("CREATE TABLE t (a INTEGER GENERATED ALWAYS AS (1))")));
     Assert.assertTrue(String.startsWith(prefix = "ERROR", stmt("select a glob 'x*' from t")))

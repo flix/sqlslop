@@ -97,6 +97,8 @@ def populate_joins(con):
                     [(10, 1, 1.5), (11, 1, 2.5), (12, 2, None), (13, 99, 4.0)])
     con.execute("CREATE INDEX b_a_id ON b(a_id)")
     con.execute("CREATE INDEX b_v_nocase ON b(v COLLATE NOCASE)")
+    con.execute("CREATE VIEW ab AS SELECT a.name, b.v FROM a JOIN b ON b.a_id = a.id")
+    con.execute("CREATE VIEW ab2(n, val) AS SELECT * FROM ab WHERE v > 2")
 
 
 LARGE_ROWS = 10000

@@ -13,6 +13,7 @@ pub mod SqlSlop.Sql.Parser {
     use SqlSlop.Sql.Ast.ColumnDef
     use SqlSlop.Sql.Ast.CreateIndex
     use SqlSlop.Sql.Ast.CreateTable
+    use SqlSlop.Sql.Ast.CreateView
     use SqlSlop.Sql.Ast.Expr
     use SqlSlop.Sql.Ast.Join
     use SqlSlop.Sql.Ast.JoinKind
@@ -20,6 +21,7 @@ pub mod SqlSlop.Sql.Parser {
     use SqlSlop.Sql.Ast.Select
     use SqlSlop.Sql.Ast.Stmt
     use SqlSlop.Sql.Ast.TableRef
+    use SqlSlop.Sql.Ast.TableSource
     use SqlSlop.Sql.Ast.UnOp
     use SqlSlop.Sql.Cursor
     use SqlSlop.Sql.Cursor.Cursor
@@ -153,18 +155,28 @@ pub mod SqlSlop.Sql.Parser {
             ResultColumn.Col(e, asName, text)
         }
 
+    ///
+    /// A table or view name, or a parenthesised SELECT, with an optional alias.
+    ///
     def tableRef(): TableRef \ {Cursor, Fail} =
-        let name = identifier();
+        let source =
+            if (acceptSym("(")) {
+                if (peekIs("SELECT")) {
+                    let q = selectStmt();
+                    expectSym(")");
+                    TableSource.Derived(q)
+                } else failHere("expected SELECT after '(' in FROM")
+            } else TableSource.Named(qualifiedName());
         let asName =
             if (accept("AS")) Some(identifier())
             else if (startsIdentifier()) Some(identifier())
             else None;
-        { name = name, asName = asName }
+        { source = source, asName = asName }
 
     def joins(acc: List[Join]): List[Join] \ {Cursor, Fail} =
-        if (acceptSym(",")) joins(({ kind = JoinKind.Cross, table = tableRef(), on = None }) :: acc)
-        else if (peekIs("NATURAL")) failHere("NATURAL JOIN is not supported")
+        if (acceptSym(",")) joins(({ kind = JoinKind.Cross, table = tableRef(), on = None, usingCols = Nil, natural = false }) :: acc)
         else {
+            let natural = accept("NATURAL");
             let kind =
                 if (accept("LEFT")) { let _ = accept("OUTER"); Some(JoinKind.Left) }
                 else if (accept("INNER")) Some(JoinKind.Inner)
@@ -172,15 +184,20 @@ pub mod SqlSlop.Sql.Parser {
                 else if (peekIs("JOIN")) Some(JoinKind.Inner)
                 else None;
             match kind {
-                case None => List.reverse(acc)
+                case None => if (natural) failHere("expected JOIN after NATURAL") else List.reverse(acc)
                 case Some(k) =>
                     expect("JOIN");
                     let t = tableRef();
-                    let on =
-                        if (accept("ON")) Some(expr())
-                        else if (peekIs("USING")) failHere("JOIN ... USING is not supported")
-                        else None;
-                    joins(({ kind = k, table = t, on = on }) :: acc)
+                    let on = if (accept("ON")) Some(expr()) else None;
+                    let usingCols =
+                        if (Option.isEmpty(on) and accept("USING")) {
+                            expectSym("(");
+                            let cols = commaList(identifier);
+                            expectSym(")");
+                            cols
+                        } else Nil;
+                    if (natural and (not Option.isEmpty(on) or not List.isEmpty(usingCols))) failHere("a NATURAL join may not have an ON or USING clause")
+                    else joins(({ kind = k, table = t, on = on, usingCols = usingCols, natural = natural }) :: acc)
             }
         }
 
@@ -397,7 +414,18 @@ pub mod SqlSlop.Sql.Parser {
             if (unique) failHere("UNIQUE is not valid before TABLE") else Stmt.CreateTable(createTable())
         }
         else if (accept("INDEX")) Stmt.CreateIndex(createIndex(unique))
-        else failHere("only CREATE TABLE and CREATE INDEX are supported")
+        else if (accept("VIEW")) {
+            if (unique) failHere("UNIQUE is not valid before VIEW") else Stmt.CreateView(createView())
+        }
+        else failHere("only CREATE TABLE, CREATE INDEX and CREATE VIEW are supported")
+
+    def createView(): CreateView \ {Cursor, Fail} =
+        ifNotExists();
+        let name = qualifiedName();
+        let columns = if (acceptSym("(")) { let cs = commaList(identifier); expectSym(")"); cs } else Nil;
+        expect("AS");
+        let q = selectStmt();
+        { name = name, columns = columns, body = q }
 
     def ifNotExists(): Unit \ {Cursor, Fail} =
         if (accept("IF")) { expect("NOT"); expect("EXISTS") } else ()

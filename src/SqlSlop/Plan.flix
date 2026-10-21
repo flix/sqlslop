@@ -23,6 +23,7 @@ pub mod SqlSlop.Plan {
     use SqlSlop.Sql.Ast.JoinKind
     use SqlSlop.Sql.Ast.ResultColumn
     use SqlSlop.Sql.Ast.Select
+    use SqlSlop.Sql.Ast.TableSource
     use SqlSlop.Sql.Ast.UnOp
     use SqlSlop.Value.Value
 
@@ -32,12 +33,12 @@ pub mod SqlSlop.Plan {
     pub enum Plan {
         // One row with no columns (SELECT without FROM).
         case Single
-        // Rows of a table reached through an access path (expressions over an empty row).
-        case Scan(Table, Access)
+        // Rows of a relation reached through an access path (expressions over an empty row).
+        case Scan(Relation, Access)
         case Filter(Plan, BExpr)
-        // left input, right table, join kind, ON predicate over the combined row,
-        // and the access path into the right table (expressions over the left row).
-        case NestedLoop(Plan, Table, JoinKind, Option[BExpr], Access)
+        // left input, right relation, join kind, ON predicate over the combined row,
+        // and the access path into the right relation (expressions over the left row).
+        case NestedLoop(Plan, Relation, JoinKind, Option[BExpr], Access)
         // input, input width, group keys, aggregates; output = representative row ++ aggregate values
         case Aggregate(Plan, Int32, List[BExpr], List[AggSpec])
         // keys with ascending flags
@@ -46,6 +47,15 @@ pub mod SqlSlop.Plan {
         case Distinct(Plan)
         // limit, offset
         case Limit(Plan, Option[BExpr], Option[BExpr])
+    }
+
+    ///
+    /// A source of rows in FROM: a base table, or a planned subquery (a
+    /// derived table or a view) with the width of its rows.
+    ///
+    pub enum Relation {
+        case Base(Table)
+        case Derived(Plan, Int32)
     }
 
     ///
@@ -84,9 +94,20 @@ pub mod SqlSlop.Plan {
     ///
     pub type alias AggSpec = { name = String, arg = Option[BExpr], distinct = Bool, separator = Option[BExpr] }
 
-    pub type alias Query = { plan = Plan, columns = Vector[String] }
+    // plan, result column names, and each result column's affinity (for use as a derived table)
+    pub type alias Query = { plan = Plan, columns = Vector[String], affinities = Vector[Affinity] }
 
-    type alias TableScope = { tableName = String, asName = Option[String], table = Table, offset = Int32, rowidSlot = Int32, indexes = List[Index] }
+    ///
+    /// One FROM item while binding: its name (for qualifiers), columns with
+    /// affinities, slot range, rowid slot (base tables only), usable indexes,
+    /// the relation to read, and the names hidden from `*` and unqualified
+    /// lookup because a USING/NATURAL join folded them into the left side.
+    ///
+    type alias TableScope = {
+        tableName = String, asName = Option[String], columns = Vector[(String, Affinity)],
+        offset = Int32, width = Int32, rowidSlot = Option[Int32], indexes = List[Index],
+        relation = Relation, hidden = List[String]
+    }
 
     type alias Scope = { tables = List[TableScope], width = Int32 }
 
@@ -100,12 +121,19 @@ pub mod SqlSlop.Plan {
             case Some((t, joins)) =>
                 let first = tableScope(t, 0, entries);
                 let (joined, _) = List.foldLeft((acc, j) -> {
-                    let (scopes, off) = acc;
-                    let sc = tableScope(j#table, off, entries);
-                    (List.append(scopes, (j, sc) :: Nil), off + tableWidth(sc#table))
-                }, (Nil, tableWidth(first#table)), joins);
-                let all = first :: List.map(snd, joined);
-                ({ tables = all, width = List.foldLeft((w, sc) -> w + tableWidth(sc#table), 0, all) }, Some(first), joined)
+                    let (scopes, soFar) = acc;
+                    let sc0 = tableScope(j#table, soFar#width, entries);
+                    // columns shared through USING / NATURAL are hidden on the right side
+                    let shared =
+                        if (j#natural) Vector.toList(Vector.map(fst, sc0#columns)) |> List.filter(n -> not Option.isEmpty(findLeftmost(n, soFar)))
+                        else j#usingCols;
+                    let sc = { tableName = sc0#tableName, asName = sc0#asName, columns = sc0#columns, offset = sc0#offset, width = sc0#width,
+                               rowidSlot = sc0#rowidSlot, indexes = sc0#indexes, relation = sc0#relation, hidden = List.map(String.toLowerCase, shared) };
+                    let next = { tables = List.append(soFar#tables, sc :: Nil), width = soFar#width + sc#width };
+                    (List.append(scopes, (j, sc, shared) :: Nil), next)
+                }, (Nil, { tables = first :: Nil, width = first#width }), joins);
+                let all = first :: List.map(x -> { let (_, sc, _) = x; sc }, joined);
+                ({ tables = all, width = List.foldLeft((w, sc) -> w + sc#width, 0, all) }, Some(first), joined)
         };
         // WHERE, split into conjuncts and placed as early as possible
         let filter = Option.map(e -> bindExpr(e, scope, None), s#filter);
@@ -113,27 +141,31 @@ pub mod SqlSlop.Plan {
         let source = match firstTable {
             case None => Plan.Single
             case Some(first) =>
-                let w = tableWidth(first#table);
-                let mine = List.filter(c -> maxSlot(c) < w, conjs);
-                withFilter(Plan.Scan(first#table, chooseAccess(first, mine)), mine)
+                let mine = List.filter(c -> maxSlot(c) < first#width, conjs);
+                withFilter(Plan.Scan(first#relation, chooseAccess(first, mine)), mine)
         };
         let joined = List.foldLeft((acc, js) -> {
             let (plan0, scopeSoFar) = acc;
-            let (j, sc) = js;
-            let scopeHere = { tables = List.append(scopeSoFar#tables, sc :: Nil), width = scopeSoFar#width + tableWidth(sc#table) };
+            let (j, sc, shared) = js;
+            let scopeHere = { tables = List.append(scopeSoFar#tables, sc :: Nil), width = scopeSoFar#width + sc#width };
+            // USING / NATURAL: equalities between the leftmost column of that name and the right one
+            let usingConjs = List.map(name -> match (findLeftmost(name, scopeSoFar), columnSlot(name, sc)) {
+                case (Some((ls, la)), Some((rs, ra))) => BExpr.Binary(BinOp.Eq, BExpr.Col(ls, la), BExpr.Col(rs, ra))
+                case _ => Fail.fail(SqlError.Runtime("cannot join using column ${name} - column not present in both tables"))
+            }, shared);
             let on = Option.map(e -> bindExpr(e, scopeHere, None), j#on);
             let off = sc#offset;
-            let mine = List.filter(c -> maxSlot(c) >= off and maxSlot(c) < off + tableWidth(sc#table), conjs);
-            let onConjs = Option.map(conjuncts, on) |> Option.getWithDefault(Nil);
+            let mine = List.filter(c -> maxSlot(c) >= off and maxSlot(c) < off + sc#width, conjs);
+            let onConjs = List.append(Option.map(conjuncts, on) |> Option.getWithDefault(Nil), usingConjs);
             let plan1 = match j#kind {
                 case JoinKind.Left =>
-                    withFilter(Plan.NestedLoop(plan0, sc#table, JoinKind.Left, on, chooseAccess(sc, onConjs)), mine)
+                    withFilter(Plan.NestedLoop(plan0, sc#relation, JoinKind.Left, conjoin(onConjs), chooseAccess(sc, onConjs)), mine)
                 case kind =>
                     let all = List.append(onConjs, mine);
-                    Plan.NestedLoop(plan0, sc#table, kind, conjoin(all), chooseAccess(sc, all))
+                    Plan.NestedLoop(plan0, sc#relation, kind, conjoin(all), chooseAccess(sc, all))
             };
             (plan1, scopeHere)
-        }, (source, { tables = Option.toList(firstTable), width = Option.map(f -> tableWidth(f#table), firstTable) |> Option.getWithDefault(0) }), joinScopes);
+        }, (source, { tables = Option.toList(firstTable), width = Option.map(f -> f#width, firstTable) |> Option.getWithDefault(0) }), joinScopes);
         let (filtered, _) = joined;
         // conjuncts that reference no table at all (e.g. WHERE 0) when there is no FROM
         let filtered1 = match firstTable {
@@ -171,22 +203,65 @@ pub mod SqlSlop.Plan {
         let projected = Plan.Project(sorted, projection);
         let distinct = if (s#distinct) Plan.Distinct(projected) else projected;
         let limited = if (Option.isEmpty(limit) and Option.isEmpty(offset)) distinct else Plan.Limit(distinct, limit, offset);
-        { plan = limited, columns = List.toVector(names) }
+        { plan = limited, columns = List.toVector(names), affinities = List.toVector(List.map(exprAffinity, projection)) }
     }
 
     def emptyScope(): Scope = { tables = Nil, width = 0 }
 
-    def tableWidth(t: Table): Int32 = Vector.length(t#columns) + 1
-
-    def tableScope(t: Ast.TableRef, offset: Int32, entries: List[Entry]): TableScope \ Fail = match Schema.findTable(t#name, entries) {
-        case None => Fail.fail(SqlError.Runtime("no such table: ${t#name}"))
-        case Some(e) =>
-            let table = Schema.tableInfo(e);
-            let n = Vector.length(table#columns);
-            { tableName = table#name, asName = t#asName, table = table, offset = offset,
-              rowidSlot = offset + Option.getWithDefault(n, table#rowidAlias),
-              indexes = Schema.usableIndexes(table#name, entries) }
+    ///
+    /// The affinity an expression carries into comparisons and derived tables.
+    ///
+    pub def exprAffinity(e: BExpr): Affinity = match e {
+        case BExpr.Col(_, aff)  => aff
+        case BExpr.Cast(_, aff) => aff
+        case _                  => Affinity.BlobAffinity
     }
+
+    ///
+    /// Builds the scope of one FROM item: a base table, a view (planned like
+    /// a derived table), or a parenthesised SELECT.
+    ///
+    def tableScope(t: Ast.TableRef, offset: Int32, entries: List[Entry]): TableScope \ Fail = match t#source {
+        case TableSource.Derived(q) => derivedScope("", t#asName, plan(q, entries), Nil, offset)
+        case TableSource.Named(name) => match Schema.findTable(name, entries) {
+            case None => Fail.fail(SqlError.Runtime("no such table: ${name}"))
+            case Some(e) =>
+                if (e#kind == "view") {
+                    let cv = Schema.viewInfo(e);
+                    derivedScope(cv#name, t#asName, plan(cv#body, entries), cv#columns, offset)
+                } else {
+                    let table = Schema.tableInfo(e);
+                    let n = Vector.length(table#columns);
+                    { tableName = table#name, asName = t#asName, columns = Vector.map(c -> (c#name, c#affinity), table#columns),
+                      offset = offset, width = n + 1, rowidSlot = Some(offset + Option.getWithDefault(n, table#rowidAlias)),
+                      indexes = Schema.usableIndexes(table#name, entries), relation = Relation.Base(table), hidden = Nil }
+                }
+        }
+    }
+
+    def derivedScope(name: String, asName: Option[String], q: Query, renames: List[String], offset: Int32): TableScope \ Fail =
+        let n = Vector.length(q#columns);
+        let names =
+            if (List.isEmpty(renames)) q#columns
+            else if (List.length(renames) == n) List.toVector(renames)
+            else Fail.fail(SqlError.Runtime("expected ${n} columns for ${name} but got ${List.length(renames)}"));
+        { tableName = name, asName = asName, columns = Vector.zip(names, q#affinities), offset = offset, width = n,
+          rowidSlot = None, indexes = Nil, relation = Relation.Derived(q#plan, n), hidden = Nil }
+
+    ///
+    /// The slot and affinity of column `name` in one scope (hidden columns included).
+    ///
+    def columnSlot(name: String, sc: TableScope): Option[(Int32, Affinity)] =
+        let lower = String.toLowerCase(name);
+        Vector.findIndexOf(c -> String.toLowerCase(fst(c)) == lower, sc#columns)
+            |> Option.map(i -> (sc#offset + i, snd(Vector.get(i, sc#columns))))
+
+    ///
+    /// The leftmost visible (not hidden) column called `name` across the scope.
+    ///
+    def findLeftmost(name: String, scope: Scope): Option[(Int32, Affinity)] =
+        let lower = String.toLowerCase(name);
+        List.findMap(sc -> if (List.memberOf(lower, sc#hidden)) None else columnSlot(name, sc), scope#tables)
 
     ///
     /// Picks the access path for a table given the conjuncts that can be
@@ -195,8 +270,9 @@ pub mod SqlSlop.Plan {
     /// column), else a full scan. Expressions used as keys may only read
     /// slots of tables to the left.
     ///
-    def chooseAccess(sc: TableScope, conjs: List[BExpr]): Access =
-        match List.findMap(c -> rowidEquality(c, sc#rowidSlot, sc#offset), conjs) {
+    def chooseAccess(sc: TableScope, conjs: List[BExpr]): Access = match sc#rowidSlot {
+        case None => Access.Full
+        case Some(rowidSlot) => match List.findMap(c -> rowidEquality(c, rowidSlot, sc#offset), conjs) {
             case Some(key) => Access.Rowid(key)
             case None =>
                 let candidates = List.filterMap(ix -> indexAccess(sc, ix, conjs), sc#indexes);
@@ -205,12 +281,13 @@ pub mod SqlSlop.Plan {
                     case Nil => Access.Full
                 }
         }
+    }
 
     ///
     /// The access path through `ix`, with its score (equality columns, range), if usable.
     ///
     def indexAccess(sc: TableScope, ix: Index, conjs: List[BExpr]): Option[(Access, (Int32, Int32))] =
-        let slots = Vector.toList(Vector.map(c -> Option.map(i -> sc#offset + i, Schema.columnIndex(fst(c), sc#table)), ix#columns));
+        let slots = Vector.toList(Vector.map(c -> Option.map(fst, columnSlot(fst(c), sc)), ix#columns));
         if (List.exists(Option.isEmpty, slots)) None
         else {
             let outer = e -> maxSlot(e) < sc#offset;
@@ -265,10 +342,13 @@ pub mod SqlSlop.Plan {
             let pad = String.repeat(2 * depth, " ");
             match p {
                 case Plan.Single => "${pad}SINGLE ROW" :: Nil
-                case Plan.Scan(t, a) => "${pad}${describeAccess(t, a)}" :: Nil
+                case Plan.Scan(Relation.Derived(sub, _), _) => List.append(lines(sub, depth + 1), "${pad}SCAN SUBQUERY" :: Nil)
+                case Plan.Scan(rel, a) => "${pad}${describeAccess(rel, a)}" :: Nil
                 case Plan.Filter(c, _) => List.append(lines(c, depth + 1), "${pad}FILTER" :: Nil)
-                case Plan.NestedLoop(c, t, kind, _, a) =>
-                    List.append(lines(c, depth + 1), "${pad}${kindName(kind)} JOIN ${describeAccess(t, a)}" :: Nil)
+                case Plan.NestedLoop(c, Relation.Derived(sub, _), kind, _, _) =>
+                    List.append(lines(c, depth + 1), List.append(lines(sub, depth + 1), "${pad}${kindName(kind)} JOIN SCAN SUBQUERY" :: Nil))
+                case Plan.NestedLoop(c, rel, kind, _, a) =>
+                    List.append(lines(c, depth + 1), "${pad}${kindName(kind)} JOIN ${describeAccess(rel, a)}" :: Nil)
                 case Plan.Aggregate(c, _, keys, specs) =>
                     List.append(lines(c, depth + 1), "${pad}AGGREGATE ${List.length(specs)} functions GROUP BY ${List.length(keys)} keys" :: Nil)
                 case Plan.Sort(c, keys) => List.append(lines(c, depth + 1), "${pad}SORT BY ${List.length(keys)} keys" :: Nil)
@@ -285,10 +365,11 @@ pub mod SqlSlop.Plan {
         case JoinKind.Cross => "CROSS"
     }
 
-    def describeAccess(t: Table, a: Access): String = match a {
-        case Access.Full => "SCAN ${t#name}"
-        case Access.Rowid(_) => "SEARCH ${t#name} USING INTEGER PRIMARY KEY (rowid=?)"
-        case Access.IndexRange(ix, eqs, lo, hi) =>
+    def describeAccess(rel: Relation, a: Access): String = match (rel, a) {
+        case (Relation.Derived(_, _), _) => "SCAN SUBQUERY"
+        case (Relation.Base(t), Access.Full) => "SCAN ${t#name}"
+        case (Relation.Base(t), Access.Rowid(_)) => "SEARCH ${t#name} USING INTEGER PRIMARY KEY (rowid=?)"
+        case (Relation.Base(t), Access.IndexRange(ix, eqs, lo, hi)) =>
             let names = Vector.toList(Vector.map(fst, ix#columns));
             let eqTerms = List.map(n -> "${n}=?", List.take(List.length(eqs), names));
             let next = Option.getWithDefault("?", List.nth(List.length(eqs), names));
@@ -352,7 +433,8 @@ pub mod SqlSlop.Plan {
                     case Some(name) => List.filter(sc -> matchesTable(name, sc), scope#tables)
                 };
                 if (List.isEmpty(tables)) Fail.fail(SqlError.Runtime(match q { case Some(n) => "no such table: ${n}" case None => "no tables specified" }))
-                else List.flatMap(sc -> Vector.toList(Vector.mapWithIndex((i, col) -> (BExpr.Col(sc#offset + i, col#affinity), col#name), sc#table#columns)), tables)
+                else List.flatMap(sc -> Vector.toList(Vector.mapWithIndex((i, col) -> (BExpr.Col(sc#offset + i, snd(col)), fst(col)), sc#columns))
+                    |> List.filter(p -> not List.memberOf(String.toLowerCase(snd(p)), sc#hidden)), tables)
             case ResultColumn.Col(e, Some(a), _) => (bindExpr(e, scope, aggs), a) :: Nil
             case ResultColumn.Col(e, None, text) =>
                 let name = match e {
@@ -476,7 +558,7 @@ pub mod SqlSlop.Plan {
 
     def matchesTable(name: String, sc: TableScope): Bool =
         let lower = String.toLowerCase(name);
-        String.toLowerCase(sc#tableName) == lower or Option.exists(a -> String.toLowerCase(a) == lower, sc#asName)
+        (not String.isEmpty(sc#tableName) and String.toLowerCase(sc#tableName) == lower) or Option.exists(a -> String.toLowerCase(a) == lower, sc#asName)
 
     ///
     /// Finds `q.name` among the tables in scope: slot, affinity and declared name.
@@ -487,16 +569,17 @@ pub mod SqlSlop.Plan {
             case Some(t) => List.filter(sc -> matchesTable(t, sc), scope#tables)
         };
         let full = match q { case Some(t) => "${t}.${name}" case None => name };
-        let hits = List.filterMap(sc -> match Schema.columnIndex(name, sc#table) {
-            case Some(i) => Some((sc#offset + i, (Vector.get(i, sc#table#columns))#affinity, (Vector.get(i, sc#table#columns))#name))
-            case None =>
-                if (isRowidName(name)) {
-                    let declared = match sc#table#rowidAlias {
-                        case Some(i) => (Vector.get(i, sc#table#columns))#name
-                        case None    => name
-                    };
-                    Some((sc#rowidSlot, Affinity.IntegerAffinity, declared))
-                } else None
+        let hits = List.filterMap(sc -> match columnSlot(name, sc) {
+            case Some((slot, aff)) =>
+                // unqualified names skip columns folded away by USING / NATURAL
+                if (Option.isEmpty(q) and List.memberOf(String.toLowerCase(name), sc#hidden)) None
+                else Some((slot, aff, fst(Vector.get(slot - sc#offset, sc#columns))))
+            case None => match sc#rowidSlot {
+                case Some(rowidSlot) if isRowidName(name) =>
+                    let declared = if (rowidSlot - sc#offset < Vector.length(sc#columns)) fst(Vector.get(rowidSlot - sc#offset, sc#columns)) else name;
+                    Some((rowidSlot, Affinity.IntegerAffinity, declared))
+                case _ => None
+            }
         }, candidates);
         match hits {
             case Nil      => if (Option.isEmpty(q) or not List.isEmpty(candidates)) Err("no such column: ${full}") else Err("no such column: ${full}")

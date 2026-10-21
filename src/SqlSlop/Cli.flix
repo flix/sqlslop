@@ -133,7 +133,7 @@ pub mod SqlSlop.Cli {
     ///
     def tables(): Unit \ {Console, Pager} = match Fail.toResult(() -> Schema.load()) {
         case Ok(entries) =>
-            Schema.tables(entries)
+            Schema.tablesAndViews(entries)
                 |> List.map(e -> e#name)
                 |> List.sort
                 |> List.forEach(name -> Console.println(name))

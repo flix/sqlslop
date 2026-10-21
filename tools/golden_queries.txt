@@ -113,3 +113,21 @@ SELECT c.LastName, COUNT(i.InvoiceId) AS n FROM Customer c LEFT JOIN Invoice i O
 SELECT e.LastName, COUNT(c.CustomerId) AS n FROM Employee e LEFT JOIN Customer c ON c.SupportRepId = e.EmployeeId GROUP BY e.EmployeeId ORDER BY e.EmployeeId
 SELECT t.TrackId FROM PlaylistTrack pt JOIN Track t ON t.TrackId = pt.TrackId WHERE pt.PlaylistId = 17 ORDER BY t.TrackId
 SELECT pt.PlaylistId, COUNT(*) AS n FROM Track t JOIN PlaylistTrack pt ON pt.TrackId = t.TrackId WHERE t.AlbumId = 1 GROUP BY pt.PlaylistId ORDER BY pt.PlaylistId
+# ---- M9: derived tables, USING, NATURAL JOIN
+SELECT artist, n FROM (SELECT ar.Name AS artist, COUNT(*) AS n FROM Artist ar JOIN Album al USING (ArtistId) GROUP BY ar.ArtistId) WHERE n > 10 ORDER BY n DESC, artist
+SELECT * FROM Album JOIN Artist USING (ArtistId) WHERE AlbumId <= 3 ORDER BY AlbumId
+SELECT ArtistId, Title FROM Album JOIN Artist USING (ArtistId) WHERE ArtistId = 1 ORDER BY AlbumId
+SELECT COUNT(*) AS n FROM Track NATURAL JOIN Genre
+SELECT COUNT(*) AS n FROM Album NATURAL JOIN Artist
+SELECT Title, Name FROM Album NATURAL JOIN Artist WHERE ArtistId IN (1, 2) ORDER BY AlbumId
+SELECT g.Name, t.n FROM Genre g JOIN (SELECT GenreId, COUNT(*) AS n FROM Track GROUP BY GenreId) t USING (GenreId) ORDER BY t.n DESC, g.Name LIMIT 5
+SELECT COUNT(*) AS n FROM (SELECT AlbumId FROM Album WHERE ArtistId = 1) JOIN Track USING (AlbumId)
+SELECT MAX(total) AS best FROM (SELECT CustomerId, SUM(Total) AS total FROM Invoice GROUP BY CustomerId)
+SELECT c.LastName, s.total FROM Customer c JOIN (SELECT CustomerId, SUM(Total) AS total FROM Invoice GROUP BY CustomerId) s ON s.CustomerId = c.CustomerId ORDER BY s.total DESC, c.CustomerId LIMIT 3
+SELECT x, COUNT(*) AS n FROM (SELECT UnitPrice AS x FROM Track) GROUP BY x ORDER BY x
+SELECT * FROM (SELECT 1 AS a, 'b' AS b)
+SELECT a.Title FROM (SELECT * FROM Album WHERE ArtistId = 1) a LEFT JOIN (SELECT * FROM Track WHERE Milliseconds > 400000) t USING (AlbumId) WHERE t.TrackId IS NULL ORDER BY a.Title
+SELECT typeof(x) AS t FROM (SELECT ArtistId AS x FROM Artist LIMIT 1) WHERE x = '1'
+SELECT ar.Name, al.Title FROM Artist ar LEFT JOIN Album al USING (ArtistId) WHERE al.AlbumId IS NULL ORDER BY ar.Name LIMIT 3
+SELECT COUNT(*) AS n FROM (SELECT * FROM (SELECT * FROM Track WHERE AlbumId = 1))
+SELECT d.AlbumId, COUNT(*) AS n FROM Track t JOIN (SELECT AlbumId FROM Album WHERE Title LIKE 'B%') d ON d.AlbumId = t.AlbumId GROUP BY d.AlbumId ORDER BY n DESC, d.AlbumId LIMIT 3

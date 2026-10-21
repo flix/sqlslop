@@ -129,6 +129,24 @@ pub mod SqlSlop.Schema {
         }
 
     ///
+    /// Parses the CREATE VIEW statement of `e`.
+    ///
+    pub def viewInfo(e: Entry): SqlSlop.Sql.Ast.CreateView \ Fail =
+        if (e#kind != "view") Fail.fail(SqlSlop.SqlError.SqlError.Runtime("${e#name} is a ${e#kind}, not a view"))
+        else match e#sql {
+            case None => Fail.corrupt("view ${e#name} has no CREATE statement")
+            case Some(sql) => match Parser.parseStatement(sql) {
+                case Stmt.CreateView(cv) => cv
+                case _ => Fail.corrupt("schema entry ${e#name} is not a CREATE VIEW statement")
+            }
+        }
+
+    ///
+    /// The entries of kind "table" or "view", in rowid (creation) order.
+    ///
+    pub def tablesAndViews(entries: List[Entry]): List[Entry] = List.filter(e -> e#kind == "table" or e#kind == "view", entries)
+
+    ///
     /// Parses the CREATE INDEX statement of `e`, or derives the columns of an
     /// automatic index (`sqlite_autoindex_<table>_1`, no statement) from the
     /// table's PRIMARY KEY. Returns `None` for automatic indexes that cannot

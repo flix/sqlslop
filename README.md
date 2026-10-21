@@ -18,6 +18,8 @@ milestones.
 | M6 aggregates, `GROUP BY`/`HAVING`, `DISTINCT`, inner/left/cross nested-loop joins | done |
 | M7 index b-trees: seeks for equality prefixes and ranges, planner picks them, `explain` | done |
 | M8 CLI: REPL with dot-commands, `--format=table|csv|json`, parse errors with a caret | done |
+| M9 derived tables `FROM (SELECT …)`, views, `JOIN … USING`, `NATURAL JOIN` | done |
+| M10 subqueries in expressions (`IN`, `EXISTS`, scalar, correlated) | next |
 
 ## Usage
 
@@ -208,8 +210,9 @@ java -jar flix.jar check
 java -jar flix.jar test
 ```
 
-The SQL subset that runs: `SELECT [DISTINCT]` over one table or inner,
-left and cross joins, `WHERE`, `GROUP BY`/`HAVING` with `count, sum, total,
+The SQL subset that runs: `SELECT [DISTINCT]` over tables, views and
+derived tables `(SELECT …) AS d`, joined with inner, left and cross joins
+(`ON`, `USING` or `NATURAL`), `WHERE`, `GROUP BY`/`HAVING` with `count, sum, total,
 avg, min, max, group_concat` (also `DISTINCT` inside them), `ORDER BY` (by
 expression, alias or column number), `LIMIT`/`OFFSET`, the expression
 grammar below, and the scalar functions `length, upper, lower, abs,
@@ -225,7 +228,8 @@ the right table once. `sqlslop explain` shows the choice. Subqueries are
 not supported. The full grammar:
 
 ```
-SELECT [DISTINCT] cols FROM t [AS a] {[LEFT|INNER|CROSS] JOIN u [ON e] | , u}
+SELECT [DISTINCT] cols FROM src [AS a] {[NATURAL] [LEFT|INNER|CROSS] JOIN src [ON e | USING (c, ...)] | , src}
+src: table | view | (SELECT ...)
 [WHERE e] [GROUP BY e, ...] [HAVING e] [ORDER BY e [ASC|DESC], ...] [LIMIT n [OFFSET m]]
 e: literals, t.c, unary - + NOT, || * / % + - < <= > >= = != IS [NOT] AND OR,
    IS [NOT] NULL, [NOT] IN (...), [NOT] LIKE p [ESCAPE c], [NOT] BETWEEN a AND b,
@@ -233,6 +237,7 @@ e: literals, t.c, unary - + NOT, || * / % + - < <= > >= = != IS [NOT] AND OR,
 CREATE TABLE with inline and table-level constraints (FOREIGN KEY, CHECK, DEFAULT,
    COLLATE, ON CONFLICT clauses are parsed and ignored), WITHOUT ROWID detected
 CREATE [UNIQUE] INDEX ... ON t (cols) [WHERE e]
+CREATE VIEW v [(cols)] AS SELECT ...
 ```
 
 Three kinds of tests:
