@@ -1,4 +1,7 @@
-# sqlslop
+# 🤡 sqlslop 🤡
+
+**Warning: this is an AI SLOP project purely intended to benchmark the Flix
+compiler. It is NOT intended to actually be used for anything.**
 
 A read-only SQLite 3 engine written in pure [Flix](https://flix.dev) (0.79.0),
 no Java interop. It opens unmodified SQLite database files; the goal is to run
