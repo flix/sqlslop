@@ -1,7 +1,7 @@
 # sqlslop — a read-only SQLite engine in Flix
 
 Goal: open an unmodified SQLite 3 database file and execute `SELECT` queries
-against it, in pure Flix (0.79.0). Writes, journals/WAL, and schema changes are
+against it, in pure Flix (0.81.0). Writes, journals/WAL, and schema changes are
 out of scope for now. Java interop is avoided; the only identified temptation
 (IEEE 754 double decoding) is solved in pure Flix.
 
@@ -13,7 +13,7 @@ the Chinook file that match Python's `sqlite3` bit for bit. The suite runs in
 about 45 s. Section 3 marks each milestone; section 7 lists where the
 implementation departed from this plan and what was learned.
 
-## 1. Guiding constraints (verified against api.flix.dev, 0.79.0)
+## 1. Guiding constraints (verified against api.flix.dev, 0.79.0; rechecked against the 0.81.0 library)
 
 | Need | Library fact | Consequence |
 |---|---|---|
@@ -28,7 +28,10 @@ implementation departed from this plan and what was learned.
 Flix rules to respect (from doc.flix.dev/for-llms): one declaration per module,
 `pub mod A.B` lives in `src/A/B.flix` with parent `pub mod A` in `src/A.flix`,
 companions first inside their module, `\` for effects, `run … with handler`,
-no `do`, no nested `run`, no top-level module named `Main`.
+no `do`, no nested `run`, no top-level module named `Main`. A function that
+reads or writes a region `r` it is given says so with `\ Read[r]`,
+`\ Write[r]` or both, never with `\ r`: 0.81.0 still accepts the old form,
+flix/flix#13849 does not.
 
 ## 2. Architecture
 

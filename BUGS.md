@@ -1,11 +1,18 @@
 # Flix issues met while building sqlslop
 
-Commentary on the Flix 0.79.0 compiler, language and standard-library
-problems encountered during milestones M0–M11, written from the project's
-git history. Each item says what happened, where, what was done about it, and
+Commentary on the Flix compiler, language and standard-library problems
+encountered during milestones M0–M11, written from the project's git
+history. Each item says what happened, where, what was done about it, and
 how I classify it. None of these have been reported upstream yet; the
 compiler-crash items are the ones worth reporting, and section 1 has enough
 detail to reproduce them from this repository.
+
+These were met on Flix 0.79.0. The project now requires 0.81.0. Rechecked
+against the 0.81.0 library sources, and still true: the library gaps of
+section 3 (all but the record `ToString` one, which was not rechecked), the
+pure comparator of `MutList.sortWith`, and the absence of `@DontInline`. The
+compiler crash of section 1 was not retried on 0.81.0; its workarounds are
+still in the code.
 
 Classification used below:
 
