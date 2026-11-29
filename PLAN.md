@@ -31,7 +31,7 @@ companions first inside their module, `\` for effects, `run … with handler`,
 no `do`, no nested `run`, no top-level module named `Main`. A function that
 reads or writes a region `r` it is given says so with `\ Read[r]`,
 `\ Write[r]` or both, never with `\ r`: 0.81.0 still accepts the old form,
-flix/flix#13849 does not (BUGS.md, section 6).
+flix/flix#13849 does not.
 
 ## 2. Architecture
 
