@@ -1,17 +1,25 @@
 # Flix issues met while building sqlslop
 
-Commentary on the Flix 0.79.0 compiler, language and standard-library
-problems encountered during milestones M0–M11, written from the project's
-git history. Each item says what happened, where, what was done about it, and
+Commentary on the Flix compiler, language and standard-library problems
+encountered during milestones M0–M11, written from the project's git
+history. Each item says what happened, where, what was done about it, and
 how I classify it. None of these have been reported upstream yet; the
 compiler-crash items are the ones worth reporting, and section 1 has enough
 detail to reproduce them from this repository.
+
+Sections 1 to 5 were met on Flix 0.79.0. The project now requires 0.81.0,
+and section 6 covers that move. Rechecked against the 0.81.0 library
+sources, and still true: the library gaps of section 3 (all but the record
+`ToString` one, which was not rechecked), the pure comparator of
+`MutList.sortWith`, and the absence of `@DontInline`. The compiler crash of
+section 1 was not retried on 0.81.0; its workarounds are still in the code.
 
 Classification used below:
 
 - **compiler bug** – the compiler itself says so, or accepts a program in
   `check` and fails to compile it later;
 - **language restriction** – a documented or deliberate rule that cost time;
+- **language change** – a newer Flix that asks for different source;
 - **library gap** – something the standard library lacks or names oddly;
 - **semantics to know** – behaviour that is defensible but differs from what
   most languages do, and bit this project.
@@ -189,3 +197,45 @@ not support overloading"); the fix is a prefix per file.
   …)`.
 - Error output is coloured by default; `sed 's/\x1b\[[0-9;]*m//g'` is needed
   before grepping logs in scripts.
+
+## 6. Language change: heap effects (the move to 0.81.0)
+
+Flix is separating heap access from regions. Up to 0.79.0, a function that
+mutates data in a region `r` has the effect `r`. flix/flix#13849 replaces
+that by two effects, `Read[r]` and `Write[r]`, and makes a region a kind of
+its own that is not an effect. 0.81.0 is the release in between: it has the
+names `Read` and `Write`, as aliases for the region, so that a project can be
+rewritten before the change lands. 0.79.0 does not know the names
+(`Undefined type 'Read'`), which is why `flix.toml` moved with the code.
+
+The project was rewritten against a build of that pull request, where both
+errors below are real, and then checked on 0.81.0, where neither is: the old
+source still compiles there. All of the work was in `SqlSlop.Plan`. The 28
+`region` blocks whose mutation stays inside one function needed nothing.
+
+### 6a. A region used as an effect (E3484)
+
+Twelve signatures said `\ r` or `\ {r, Fail}`. Each now says
+`\ { Read[r], Write[r] }`: `MutSet.add` and `MutList.push` both read and
+write, and `envRefMaxExpr` does a `Ref.get` and a `Ref.put`, so none could be
+narrowed to one of the two. The error is a good one: "expected an effect but
+found a region", followed by the three forms to write instead.
+
+### 6b. A region that nothing determines (E6851)
+
+`bindExpr` takes `aggs: Option[MutList[(String, AggSpec), r]]`, and twelve
+call sites passed `None`. Nothing then says what `r` is. Flix used to set
+such a region to `Pure`, which made those calls pure; with heap effects it is
+an error, "Unable to determine the region of the effect 'Read[rc0]'". The fix
+is `bindPlain`, which calls `bindExpr` inside a local region and passes
+`noAggs(rc)`, a `None` typed at that region.
+
+Two things to know:
+
+- Kind errors are reported before type errors. The twelve E6851 errors
+  appeared only once the twelve E3484 errors were gone, so the first error
+  count understated the work.
+- A type ascription is not enough. `(None: Option[MutList[…, rc]])` inside
+  `region rc { … }` type-checks, but `rc` is then reported as an unused local
+  variable (E8736): a use in a type does not count. Hence `noAggs`, which
+  takes the `Region[r]` value.

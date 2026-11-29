@@ -286,16 +286,16 @@ pub mod SqlSlop.Plan {
             let key = match resolveAlias(oe, aliases, projection) {
                 case Some(b) => b
                 case None => match oe {
-                    case Expr.Column(None, _) => bindExpr(oe, resultScope, None, entries)
-                    case Expr.Collate(Expr.Column(None, _), _) => bindExpr(oe, resultScope, None, entries)
+                    case Expr.Column(None, _) => bindPlain(oe, resultScope, entries)
+                    case Expr.Collate(Expr.Column(None, _), _) => bindPlain(oe, resultScope, entries)
                     case _ => Fail.fail(SqlError.Runtime("ORDER BY term does not match any column in the result set"))
                 }
             };
             (key, asc, Option.getWithDefault(asc, nulls))
         }, s#orderBy);
         let noScope = { tables = Nil, width = 0, outers = outers, envWidth = envWidth, ctes = ctes };
-        let limit = Option.map(e -> bindExpr(e, noScope, None, entries), s#limit);
-        let offset = Option.map(e -> bindExpr(e, noScope, None, entries), s#offset);
+        let limit = Option.map(e -> bindPlain(e, noScope, entries), s#limit);
+        let offset = Option.map(e -> bindPlain(e, noScope, entries), s#offset);
         let sorted = if (List.isEmpty(orderBy)) combined else Plan.Sort(combined, orderBy);
         let limited = if (Option.isEmpty(limit) and Option.isEmpty(offset)) sorted else Plan.Limit(sorted, limit, offset);
         { plan = limited, columns = first#columns, affinities = first#affinities }
@@ -333,7 +333,7 @@ pub mod SqlSlop.Plan {
                 (scopeOf(all, List.foldLeft((w, sc) -> w + sc#width, 0, all)), Some(first), joined)
         };
         // WHERE, split into conjuncts and placed as early as possible
-        let filter = Option.map(e -> bindExpr(e, scope, None, entries), s#filter);
+        let filter = Option.map(e -> bindPlain(e, scope, entries), s#filter);
         let conjs = Option.map(conjuncts, filter) |> Option.getWithDefault(Nil);
         // Where each conjunct is evaluated: the first point at which all its
         // slots exist, but never below a RIGHT/FULL join (which null-extends
@@ -361,7 +361,7 @@ pub mod SqlSlop.Plan {
                 case (Some((ls, la)), Some((rs, ra))) => BExpr.Binary(BinOp.Eq, BExpr.Col(ls, la), BExpr.Col(rs, ra))
                 case _ => Fail.fail(SqlError.Runtime("cannot join using column ${name} - column not present in both tables"))
             }, shared);
-            let on = Option.map(e -> bindExpr(e, scopeHere, None, entries), j#on);
+            let on = Option.map(e -> bindPlain(e, scopeHere, entries), j#on);
             let here = List.filter(c -> position(c) == k, conjs);
             let onConjs = List.append(Option.map(conjuncts, on) |> Option.getWithDefault(Nil), usingConjs);
             let plan1 = match j#kind {
@@ -420,8 +420,8 @@ pub mod SqlSlop.Plan {
             case (Plan.Filter(Plan.Aggregate(child, w, keys, _), h), Some(l)) => Plan.Filter(Plan.Aggregate(child, w, keys, List.map(snd, MutList.toList(l))), h)
             case (p, _) => p
         };
-        let limit = Option.map(e -> bindExpr(e, scopeOf(Nil, 0), None, entries), s#limit);
-        let offset = Option.map(e -> bindExpr(e, scopeOf(Nil, 0), None, entries), s#offset);
+        let limit = Option.map(e -> bindPlain(e, scopeOf(Nil, 0), entries), s#limit);
+        let offset = Option.map(e -> bindPlain(e, scopeOf(Nil, 0), entries), s#offset);
         // window functions run over the (aggregated) rows; their placeholders become slots after the aggregates
         let aggCount = match aggs { case Some(l) => MutList.length(l) case None => 0 };
         let winBase = scope#width + aggCount;
@@ -532,7 +532,7 @@ pub mod SqlSlop.Plan {
     /// slots when `top`, and references from nested subqueries to this
     /// query's level (environment slots in `[lo, lo + width)`).
     ///
-    def slotsOfExpr(e: BExpr, lo: Int32, width: Int32, top: Bool, acc: MutSet[Int32, r]): Unit \ r =
+    def slotsOfExpr(e: BExpr, lo: Int32, width: Int32, top: Bool, acc: MutSet[Int32, r]): Unit \ { Read[r], Write[r] } =
         let go = x -> slotsOfExpr(x, lo, width, top, acc);
         let sub = p -> planSlotsNested(p, lo, width, acc);
         match e {
@@ -547,14 +547,14 @@ pub mod SqlSlop.Plan {
     ///
     /// Slots of this query read by a nested plan (only through Env references).
     ///
-    def planSlotsNested(p: Plan, lo: Int32, width: Int32, acc: MutSet[Int32, r]): Unit \ r =
+    def planSlotsNested(p: Plan, lo: Int32, width: Int32, acc: MutSet[Int32, r]): Unit \ { Read[r], Write[r] } =
         let _ = mapExprs(p, e -> { slotsOfExpr(e, lo, width, false, acc); e });
         ()
 
     ///
     /// Slots read by the expressions of this query's own plan nodes.
     ///
-    def planSlots(p: Plan, lo: Int32, width: Int32, acc: MutSet[Int32, r]): Unit \ r =
+    def planSlots(p: Plan, lo: Int32, width: Int32, acc: MutSet[Int32, r]): Unit \ { Read[r], Write[r] } =
         let ex = e -> slotsOfExpr(e, lo, width, true, acc);
         let access = a -> match a {
             case Access.Rowid(e) => ex(e)
@@ -980,7 +980,7 @@ pub mod SqlSlop.Plan {
         Ref.get(best)
     }
 
-    def envRefMaxExpr(e: BExpr, lo: Int32, hi: Int32, best: Ref[Int32, r]): Unit \ r =
+    def envRefMaxExpr(e: BExpr, lo: Int32, hi: Int32, best: Ref[Int32, r]): Unit \ { Read[r], Write[r] } =
         let go = x -> envRefMaxExpr(x, lo, hi, best);
         match e {
             case BExpr.Env(slot, _) => if (slot >= lo and slot < hi and slot - lo > Ref.get(best)) Ref.put(slot - lo, best) else ()
@@ -1022,7 +1022,7 @@ pub mod SqlSlop.Plan {
     ///
     /// Expands `*` and binds each result column; returns the expressions and their names.
     ///
-    def bindResultColumns(cols: List[ResultColumn], scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], wins: Option[MutList[(String, WinSpec), r]], named: List[(String, Ast.WindowSpec)], entries: List[Entry]): (List[BExpr], List[String]) \ {r, Fail} =
+    def bindResultColumns(cols: List[ResultColumn], scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], wins: Option[MutList[(String, WinSpec), r]], named: List[(String, Ast.WindowSpec)], entries: List[Entry]): (List[BExpr], List[String]) \ { Read[r], Write[r], Fail } =
         let bound = List.flatMap(c -> match c {
             case ResultColumn.AllOf(q) =>
                 let tables = match q {
@@ -1050,7 +1050,7 @@ pub mod SqlSlop.Plan {
     /// Window calls are replaced by `WinRef` placeholders; everything else is
     /// bound as usual (aggregates inside window arguments included).
     ///
-    def bindTop(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], wins: Option[MutList[(String, WinSpec), r]], named: List[(String, Ast.WindowSpec)], entries: List[Entry]): BExpr \ {r, Fail} = match e {
+    def bindTop(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], wins: Option[MutList[(String, WinSpec), r]], named: List[(String, Ast.WindowSpec)], entries: List[Entry]): BExpr \ { Read[r], Write[r], Fail } = match e {
         case Expr.Window(f, args, spec) => match wins {
             case None => Fail.fail(SqlError.Runtime("misuse of window function ${f}()"))
             case Some(list) =>
@@ -1155,13 +1155,13 @@ pub mod SqlSlop.Plan {
     ///
     def bindKey(e: Expr, scope: Scope, aliases: List[(String, BExpr)], projection: List[BExpr], entries: List[Entry]): BExpr \ Fail = match resolveAlias(e, aliases, projection) {
         case Some(b) => b
-        case None    => bindExpr(e, scope, None, entries)
+        case None    => bindPlain(e, scope, entries)
     }
 
     ///
     /// ORDER BY terms: aliases and column numbers take precedence over columns.
     ///
-    def bindOrderKey(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], wins: Option[MutList[(String, WinSpec), r]], named: List[(String, Ast.WindowSpec)], aliases: List[(String, BExpr)], projection: List[BExpr], entries: List[Entry]): BExpr \ {r, Fail} =
+    def bindOrderKey(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], wins: Option[MutList[(String, WinSpec), r]], named: List[(String, Ast.WindowSpec)], aliases: List[(String, BExpr)], projection: List[BExpr], entries: List[Entry]): BExpr \ { Read[r], Write[r], Fail } =
         match resolveAlias(e, aliases, projection) {
             case Some(b) => b
             case None    => if (Ast.containsWindow(e)) bindTop(e, scope, aggs, wins, named, entries) else bindWithAliases(e, scope, aggs, aliases, true, entries)
@@ -1171,7 +1171,7 @@ pub mod SqlSlop.Plan {
     /// Binds `e`; unqualified names that are not columns may be result aliases
     /// (HAVING). With `aliasFirst`, aliases win over columns (ORDER BY).
     ///
-    def bindWithAliases(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], aliases: List[(String, BExpr)], aliasFirst: Bool, entries: List[Entry]): BExpr \ {r, Fail} = match e {
+    def bindWithAliases(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], aliases: List[(String, BExpr)], aliasFirst: Bool, entries: List[Entry]): BExpr \ { Read[r], Write[r], Fail } = match e {
         case Expr.Column(None, name) =>
             let found = List.find(p -> fst(p) == String.toLowerCase(name), aliases) |> Option.map(snd);
             match (found, lookupColumn(None, name, scope)) {
@@ -1201,7 +1201,7 @@ pub mod SqlSlop.Plan {
     /// Binds an expression. Aggregate calls are allowed only when `aggs` is
     /// given; each becomes a slot after the input row.
     ///
-    pub def bindExpr(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ {r, Fail} = match e {
+    pub def bindExpr(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ { Read[r], Write[r], Fail } = match e {
         case Expr.Lit(v)              => BExpr.Lit(v)
         case Expr.Column(q, name)     => match lookupColumn(q, name, scope) {
             case Ok((slot, aff, _, isEnv, co)) =>
@@ -1230,10 +1230,25 @@ pub mod SqlSlop.Plan {
     }
 
     ///
+    /// Binds an expression in which aggregate calls are not allowed.
+    ///
+    /// The absent list of aggregates still needs a region: a local one, so
+    /// that the heap effects of `bindExpr` do not escape.
+    ///
+    def bindPlain(e: Expr, scope: Scope, entries: List[Entry]): BExpr \ Fail = region rc {
+        bindExpr(e, scope, noAggs(rc), entries)
+    }
+
+    ///
+    /// No list of aggregates, in the given region.
+    ///
+    def noAggs(_: Region[r]): Option[MutList[(String, AggSpec), r]] = None
+
+    ///
     /// LIKE, IN, BETWEEN and CASE (kept apart from `bindExpr` to keep each
     /// generated method small).
     ///
-    def bindPredicate(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ {r, Fail} =
+    def bindPredicate(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ { Read[r], Write[r], Fail } =
         let go = x -> bindExpr(x, scope, aggs, entries);
         match e {
             case Expr.Like(n, a, p, esc)  => BExpr.Like(n, go(a), go(p), Option.map(go, esc))
@@ -1248,7 +1263,7 @@ pub mod SqlSlop.Plan {
     /// Function calls: aggregates become slots after the input row (when
     /// allowed); scalar functions bind their arguments.
     ///
-    def bindCall(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ {r, Fail} = match e {
+    def bindCall(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ { Read[r], Write[r], Fail } = match e {
         case Expr.Call(f, distinct, args) =>
             let lower = String.toLowerCase(f);
             if (Ast.isAggregateCall(f, args)) match aggs {
@@ -1263,8 +1278,8 @@ pub mod SqlSlop.Plan {
                             let spec = match (lower, args) {
                                 case ("count", Expr.Star(_) :: Nil) => { name = lower, arg = None, distinct = distinct, separator = None }
                                 case ("group_concat", a :: sep :: Nil) =>
-                                    { name = lower, arg = Some(bindExpr(a, scope, None, entries)), distinct = distinct, separator = Some(bindExpr(sep, scope, None, entries)) }
-                                case (_, a :: Nil) => { name = lower, arg = Some(bindExpr(a, scope, None, entries)), distinct = distinct, separator = None }
+                                    { name = lower, arg = Some(bindPlain(a, scope, entries)), distinct = distinct, separator = Some(bindPlain(sep, scope, entries)) }
+                                case (_, a :: Nil) => { name = lower, arg = Some(bindPlain(a, scope, entries)), distinct = distinct, separator = None }
                                 case _ => Fail.fail(SqlError.Runtime("wrong number of arguments to function ${f}()"))
                             };
                             MutList.push((key, spec), list);
@@ -1280,7 +1295,7 @@ pub mod SqlSlop.Plan {
     ///
     /// IN (SELECT …), EXISTS and scalar subqueries.
     ///
-    def bindSubqueryExpr(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ {r, Fail} = match e {
+    def bindSubqueryExpr(e: Expr, scope: Scope, aggs: Option[MutList[(String, AggSpec), r]], entries: List[Entry]): BExpr \ { Read[r], Write[r], Fail } = match e {
         case Expr.InSelect(neg, a, q) =>
             let sub = subquery(q, scope, entries);
             if (Vector.length(sub#columns) != 1) Fail.fail(SqlError.Runtime("sub-select returns ${Vector.length(sub#columns)} columns - expected 1"))
